@@ -52,8 +52,8 @@ working tree automatically; omit the build-arg to ship `unknown`.
 
 ## Architecture
 
-- `BleClient.kt` — scans for the NUS service UUID, connects to the first
-  advertiser, negotiates MTU 517, subscribes to TX notifications, and
+- `BleClient.kt` — scans for the NUS service UUID, connects to the last-known tractor (else the
+  strongest signal), negotiates MTU 517, subscribes to TX notifications, and
   reassembles framed messages (`[u16 BE length][payload]`).
 - `MainActivity.kt` — hosts the WebView, manages runtime permissions, shows a
   status bar that auto-hides on connect, exposes the `DashboardBridge` JS

@@ -28,8 +28,8 @@ import java.util.UUID
 /**
  * Connects to the ESP32 over BLE and forwards reassembled JSON snapshots to a Listener.
  *
- * Scans for an advertiser exposing [NUS_SVC], connects to the first match,
- * negotiates a 517-byte MTU, subscribes to the TX characteristic, and
+ * Scans for advertisers exposing [NUS_SVC], connects to the one that last
+ * delivered dashboard data (else the strongest signal), negotiates a 517-byte MTU, subscribes to the TX characteristic, and
  * reassembles length-prefixed framed messages from the notification stream.
  *
  * Reconnects automatically when disconnected, with exponential backoff.
@@ -66,6 +66,15 @@ class BleClient(
     private var wantConnected = false
     private var lastScanStartMs = -MIN_SCAN_INTERVAL_MS
 
+    // Device selection. knownAddress is the last device that actually delivered
+    // dashboard JSON (persisted); rejected holds devices that connected but
+    // never did, so the next scan skips them.
+    private val prefs = context.getSharedPreferences("ble", Context.MODE_PRIVATE)
+    private var knownAddress: String? = prefs.getString(PREF_ADDRESS, null)
+    private val rejected = HashSet<String>()
+    private var bestCandidate: ScanResult? = null
+    private var gotData = false
+
     fun start() {
         wantConnected = true
         beginScan()
@@ -83,6 +92,7 @@ class BleClient(
     fun rescan() {
         handler.removeCallbacks(reconnectRunnable)
         closeGatt()
+        rejected.clear()
         reconnectAttempts = 0
         wantConnected = true
         beginScan()
@@ -123,10 +133,19 @@ class BleClient(
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val dev = result.device ?: return
                 // Guard against duplicate results racing into connectTo.
-                if (gatt != null) return
+                if (gatt != null || dev.address in rejected) return
                 Log.i(TAG, "Found ${dev.address} rssi=${result.rssi}")
-                stopScanInternal()
-                connectTo(dev)
+                if (dev.address == knownAddress) {
+                    stopScanInternal()
+                    connectTo(dev)
+                    return
+                }
+                // The NUS UUID is generic — plenty of unrelated gadgets use it.
+                // For a device we have never had dashboard data from, collect
+                // for a moment and take the strongest signal, not the first.
+                val best = bestCandidate
+                if (best == null) handler.postDelayed(pickCandidate, CANDIDATE_WINDOW_MS)
+                if (best == null || result.rssi > best.rssi) bestCandidate = result
             }
             override fun onScanFailed(errorCode: Int) {
                 Log.w(TAG, "Scan failed code=$errorCode")
@@ -163,8 +182,16 @@ class BleClient(
 
     private val delayedScan = Runnable { if (wantConnected) beginScan() }
 
+    private val pickCandidate = Runnable {
+        val dev = bestCandidate?.device
+        stopScanInternal()
+        if (dev != null && gatt == null) connectTo(dev)
+    }
+
     private fun stopScanInternal() {
         handler.removeCallbacks(scanTimeout)
+        handler.removeCallbacks(pickCandidate)
+        bestCandidate = null
         handler.removeCallbacks(delayedScan)
         scanCallback?.let { cb ->
             try { adapter?.bluetoothLeScanner?.stopScan(cb) } catch (_: Throwable) {}
@@ -186,8 +213,18 @@ class BleClient(
         if (gatt != null) dropAndRetry("Connection timed out")
     }
 
+    // The firmware pushes at least every 2 s (BLE_HEARTBEAT_MS), so a device
+    // that stays silent this long after subscribing is not the tractor.
+    private val dataTimeout = Runnable {
+        val g = gatt ?: return@Runnable
+        rejected += g.device.address
+        dropAndRetry("No dashboard data from ${g.device.address}")
+    }
+
     private fun closeGatt() {
         handler.removeCallbacks(setupTimeout)
+        handler.removeCallbacks(dataTimeout)
+        gotData = false
         gatt?.disconnect()
         gatt?.close()
         gatt = null
@@ -275,6 +312,7 @@ class BleClient(
                     return@onMain
                 }
                 handler.removeCallbacks(setupTimeout)
+                handler.postDelayed(dataTimeout, DATA_TIMEOUT_MS)
                 reconnectAttempts = 0
                 listener.onStateChange(State.CONNECTED, "Connected")
             }
@@ -327,6 +365,15 @@ class BleClient(
                 rxBuffer.reset()
                 return
             }
+            if (!gotData) {
+                gotData = true
+                handler.removeCallbacks(dataTimeout)
+                val addr = gatt?.device?.address
+                if (addr != null && addr != knownAddress) {
+                    knownAddress = addr
+                    prefs.edit().putString(PREF_ADDRESS, addr).apply()
+                }
+            }
             listener.onJson(s)
         }
     }
@@ -354,6 +401,9 @@ class BleClient(
     companion object {
         private const val TAG = "BleClient"
         private const val SETUP_TIMEOUT_MS = 15_000L
+        private const val DATA_TIMEOUT_MS = 10_000L
+        private const val CANDIDATE_WINDOW_MS = 2_000L
+        private const val PREF_ADDRESS = "address"
         // 30 s / 5 starts = 6 s; a little over to stay clear of the limit.
         private const val MIN_SCAN_INTERVAL_MS = 7_000L
         // Firmware BLE_CHUNK_BYTES (180) + 3-byte ATT notification header.
