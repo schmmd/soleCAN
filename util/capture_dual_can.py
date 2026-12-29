@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time-synced dual-CAN capture via Canalyst-II.
+"""Time-synced dual-CAN capture via Canalyst-II or a dual-port SLCAN adapter.
 
 CAN0 (channel 0): BMS diagnostic port — actively polled for the ~30-DID
                   baseline set (see bms/solectrac-bms-diagnostics.py).
@@ -10,10 +10,17 @@ both share a single host timeline.  Time alignment is automatic: the
 canalystii driver stamps frames with the host monotonic clock, and both
 channels run through one adapter so there's no inter-device offset.
 
+With --diag-port / --obd-port the two buses are instead two SLCAN serial
+ports (e.g. a LilyGo T-2CAN running the lilycan firmware).  Frames are then
+stamped with the host clock on arrival, and the OBD2 port is opened
+listen-only.  The ASC channel numbers are the same as for the Canalyst-II.
+
 Usage:
     util/capture_dual_can.py session.asc
     util/capture_dual_can.py session.asc --rate 1.0 --duration 600
     util/capture_dual_can.py session.asc --diag-channel 0 --obd-channel 1
+    util/capture_dual_can.py session.asc --diag-port /dev/cu.usbmodemlilycan3 \
+                                         --obd-port /dev/cu.usbmodemlilycan1
 """
 
 import argparse
@@ -51,10 +58,15 @@ class TaggedForwarder(can.Listener):
     """Listener that stamps msg.channel, counts frames, and forwards downstream.
 
     canalystii's multi-channel Bus already sets msg.channel on RX, but TX
-    frames echoed back through IsoTp don't carry one — tag defensively so
-    the ASC always records which bus a frame came from.  The frame counter
-    and last-seen timestamp drive the live status line.
+    frames echoed back through IsoTp don't carry one, and an SLCAN bus
+    reports its serial port there — so always stamp the channel number, and
+    the ASC records which bus a frame came from.  The frame counter and
+    last-seen timestamp drive the live status line.
     """
+
+    # Frames reach the shared ASC writer from several threads (one Notifier
+    # per SLCAN bus, plus the poll loop logging its own requests).
+    _write_lock = threading.Lock()
 
     def __init__(self, channel: int, target: can.Listener):
         self.channel = channel
@@ -64,12 +76,12 @@ class TaggedForwarder(can.Listener):
         self.unique_ids: set[int] = set()
 
     def on_message_received(self, msg: can.Message) -> None:
-        if msg.channel is None or msg.channel == "":
-            msg.channel = self.channel
+        msg.channel = self.channel
         self.frames += 1
         self.last_ts = time.monotonic()
         self.unique_ids.add(msg.arbitration_id)
-        self.target.on_message_received(msg)
+        with self._write_lock:
+            self.target.on_message_received(msg)
 
 
 class ChannelDispatcher(can.Listener):
@@ -147,21 +159,18 @@ def main() -> int:
                    help="canalystii channel for BMS diagnostic bus (default: 0)")
     p.add_argument("--obd-channel", type=int, default=1,
                    help="canalystii channel for OBD2 bus (default: 1)")
+    p.add_argument("--diag-port", metavar="DEV",
+                   help="SLCAN serial port on the BMS diagnostic bus; with "
+                        "--obd-port, use these instead of a Canalyst-II")
+    p.add_argument("--obd-port", metavar="DEV",
+                   help="SLCAN serial port on the OBD2 bus (opened listen-only)")
     args = p.parse_args()
+    if bool(args.diag_port) != bool(args.obd_port):
+        p.error("--diag-port and --obd-port must be given together")
 
     out_dir = os.path.dirname(os.path.abspath(args.output))
     if out_dir and not os.path.isdir(out_dir):
         raise SystemExit(f"output directory does not exist: {out_dir}")
-
-    # canalystii's USB device can only be claimed once per process, so both
-    # CAN channels live on a single Bus instance with channel=[a, b].
-    # Outgoing msg.channel selects which controller transmits; incoming
-    # msg.channel reports which controller received.
-    bus = can.Bus(
-        interface="canalystii",
-        channel=[args.diag_channel, args.obd_channel],
-        bitrate=BITRATE,
-    )
 
     writer = can.ASCWriter(args.output)
     diag_reader = can.BufferedReader()
@@ -169,17 +178,37 @@ def main() -> int:
     diag_fwd = TaggedForwarder(args.diag_channel, writer)
     obd_fwd = TaggedForwarder(args.obd_channel, writer)
 
-    dispatcher = ChannelDispatcher({
-        args.diag_channel: [diag_fwd, diag_reader],
-        args.obd_channel: [obd_fwd],
-    })
-    notifier = can.Notifier(bus, [dispatcher])
+    if args.diag_port:
+        # Two independent SLCAN ports: one bus and one Notifier each, so no
+        # channel routing is needed.
+        diag_bus = can.Bus(interface="slcan", channel=args.diag_port, bitrate=BITRATE)
+        obd_bus = can.Bus(interface="slcan", channel=args.obd_port, bitrate=BITRATE,
+                          listen_only=True)
+        buses = [diag_bus, obd_bus]
+        notifiers = [can.Notifier(diag_bus, [diag_fwd, diag_reader]),
+                     can.Notifier(obd_bus, [obd_fwd])]
+    else:
+        # canalystii's USB device can only be claimed once per process, so both
+        # CAN channels live on a single Bus instance with channel=[a, b].
+        # Outgoing msg.channel selects which controller transmits; incoming
+        # msg.channel reports which controller received.
+        diag_bus = can.Bus(
+            interface="canalystii",
+            channel=[args.diag_channel, args.obd_channel],
+            bitrate=BITRATE,
+        )
+        buses = [diag_bus]
+        dispatcher = ChannelDispatcher({
+            args.diag_channel: [diag_fwd, diag_reader],
+            args.obd_channel: [obd_fwd],
+        })
+        notifiers = [can.Notifier(diag_bus, [dispatcher])]
 
-    # IsoTp gets a channel-pinning shim around the shared bus so its TX
-    # frames go out on the diagnostic channel.  The BufferedReader feeds
-    # responses (filtered by channel via the dispatcher); the
+    # IsoTp gets a channel-pinning shim around the bus so that, on the shared
+    # canalystii bus, its TX frames go out on the diagnostic channel.  The
+    # BufferedReader feeds responses (diagnostic bus only); the
     # TaggedForwarder also logs our outgoing UDS requests to the ASC.
-    tp = IsoTp(ChannelBus(bus, args.diag_channel), REQ_ID, RESP_ID,
+    tp = IsoTp(ChannelBus(diag_bus, args.diag_channel), REQ_ID, RESP_ID,
                reader=diag_reader, writer=diag_fwd)
 
     stop = threading.Event()
@@ -241,9 +270,11 @@ def main() -> int:
     finally:
         stop.set()
         status.join(timeout=2.0)
-        notifier.stop()
+        for notifier in notifiers:
+            notifier.stop()
         writer.stop()
-        bus.shutdown()
+        for bus in buses:
+            bus.shutdown()
         elapsed = time.monotonic() - started
         print(
             f"Stopped after {elapsed:.1f}s.\n"

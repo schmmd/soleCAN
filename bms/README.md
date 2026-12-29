@@ -29,7 +29,8 @@ Confidence markers used throughout: **CONFIRMED**, **TENTATIVE**, **UNKNOWN**.
 - Nominal pack voltage: 72 V (≈ 78.5 V at high SOC)
 - Temperature probes: 7 per subsystem
 - HV rails: B+, HV1 (Main+), HV2, HV3 active; HV4 / HV5 not used
-- Contactors: HSS1 (Main+), HSS2–HSS5, LSS1 (only HSS1 closed when idle)
+- Contactors: HSS1 (Main+), HSS2–HSS4, LSS1 — live state in DID `0x0900`
+  (HSS1 + HSS3 closed with the key on, not charging)
 - "Calibrating" Running mode — CONFIRMED as this BMS's normal idle state,
   not a special diagnostic mode. Anchored against the iBMS XLSX
   `Device info. 0x92` → `Current mode` column: every populated row across
@@ -58,7 +59,8 @@ directly, but the bus is shared with the OBD-II side at 250 kbit/s
 | `0x11` | ECUReset                | `11 61` before a history read, `11 01` after — see "History export" |
 | `0x22` | ReadDataByIdentifier    | All live-data and identity reads              |
 | `0x27` | SecurityAccess          | Level 1 unlock (`27 01` seed, `27 02` key)    |
-| `0x31` | RoutineControl          | Six `0xF009`–`0xF011` routines, trigger UNKNOWN |
+| `0x2E` | WriteDataByIdentifier   | `2E 28 01 <u32>` — iBMS sets the BMS RTC on connect |
+| `0x31` | RoutineControl          | Six `0xF009`–`0xF011` routines, polled by the iBMS force-control page |
 | `0x35` / `0x36` | RequestUpload / TransferData | History log read from NAND — see "History export" |
 | `0x34` / `0x36` / `0x37` | RequestDownload / TransferData / TransferExit | Bootstrap 1528 B write to `0x00003A00`, purpose UNKNOWN |
 
@@ -99,7 +101,8 @@ The iBMS PC tool performs a fixed 11-step sequence on every connection
 | 8    | `34 00 24 00 00 3A 00 05 F8`         | RequestDownload: 1528 B to `0x00003A00`       |
 | 9    | `36 01` / `36 02` / `36 03`          | TransferData (3 × ~516 B)                     |
 | 10   | `37`                                 | TransferExit                                  |
-| 11   | `22 A5 03`, `22 A5 05`, `22 A5 0D`   | Additional identity / status reads            |
+| 11   | `22 A5 03`, `22 A5 05`, `22 A5 0D`   | Additional identity reads (FWID, HWID)        |
+| 12   | `2E 28 01 <BE u32>`                  | Set BMS RTC to PC time (seen ~1.7 s in, iBMS v3.1.8) |
 
 Steps 8–10 are the open mystery — see "Bootstrap RequestDownload" in the investigation notes appendix.
 
@@ -118,7 +121,18 @@ table" in the iBMS-software-notes appendix.
 | `0xF195` | ASCII string   | `"3.0.4.4"` (FW version)                  | CONFIRMED  |
 | `0xA50F` | ASCII string   | `"A650_C121.074.001.01_T1.0.2"`           | CONFIRMED  |
 | `0xA500` | 1-byte flag    | `0x01` (discovery / liveness)             | TENTATIVE  |
-| `0xA503`, `0xA505`, `0xA50D` | varying (4–19 B) | Identity / status block | UNKNOWN |
+| `0xA505` | ASCII string   | `"F9BVL020901"` — iBMS flash page **FWID**   | CONFIRMED  |
+| `0xA506` | ASCII string   | `"BB8TA421601"` — **BurnId**                 | CONFIRMED  |
+| `0xA507` | ASCII string   | 40 hex chars — **SCID** (`e66e357d…7b3975`)  | CONFIRMED  |
+| `0xA50D` | 16 raw bytes   | **HWID**, shown as 32 hex digits (`2290432064100800D090A000A0000022`) | CONFIRMED |
+| `0xA501`, `0xA502` | ASCII string | `"UDAN"`, `"BMS"` (vendor / product)   | TENTATIVE  |
+| `0xA503` | 7 bytes        | `"U6/iU6"` + NUL                             | UNKNOWN    |
+| `0xA50E` | ASCII string   | `"7"`                                        | UNKNOWN    |
+
+The FWID / BurnId / SCID / HWID rows match the iBMS flash ("Burn Device")
+page character-for-character. The same page's `Device type A650` and
+`SW Ver. T1.0.2` are the two ends of the `0xA50F` string; its
+`HWVersion V1.0.7` has no identified source DID.
 
 ### Per-cell live data
 
@@ -148,10 +162,9 @@ for the same physical probe.
 | 2..3   | BE u16  | SOH × 10 (%)                         | `0x03E8` = 100.0 % |
 | 4..5   | BE u16  | HV1 / Pack voltage × 10 (V)          | `0x0311` = 78.5 V |
 | 6..7   | BE i16  | Signed pack current × 10 (A). **Positive = charging into pack, negative = discharging** — opposite sign convention from J1939 `F100F3` data[2..3] | `0xFFED` = −1.9 A (idle standby draw); +194 (`0x00C2`) during 120 V charging |
-| 8      | u8      | `0x00` padding                       | constant        |
-| 9      | u8      | Cell-mV spread (max − min)           | 4–15 mV; r ≈ 0.83 vs `0x2820`/`0x2828`; exact match ≈ 76 % of the time (small skew from staggered polls) |
-| 10     | u8      | Raw state code — meaning **UNKNOWN**. Values 50–54 seen across the dual captures; it does **not** map cleanly to charge/discharge direction or to current magnitude. Examples: 52 appears in both ~19 A charging (L1 10→100 %) and ~19 A discharging (mowing); 50 only under heavier discharge; 53 under both 38 A L2 charging **and** idle (0 A) at high SOC/voltage (97.5 %, 82.7 V); 54 near-idle on L2. Derive charge/discharge from the signed current (bytes 6..7) instead. An earlier CONFIRMED {50 = discharge, 51 = idle, 52 = charge} reading fit the two short early captures but is contradicted by the longer L1/L2/idle ones. Mirrored 99.9 % by `0x2810` byte 9. | 50–54; not a clean direction/level indicator |
-| 11     | u8      | `0x06` constant (struct version tag) | constant        |
+| 8..9   | BE u16  | Cell-mV spread (max − min) — iBMS "Cell volt. delta" (`0x0005` = 0.005 V on screen); high byte never seen non-zero | 4–15 mV; r ≈ 0.83 vs `0x2820`/`0x2828`; exact match ≈ 76 % of the time (small skew from staggered polls) |
+| 10     | u8      | Raw state code — meaning **UNKNOWN**. Values 50–54 seen across the dual captures; it does **not** map cleanly to charge/discharge direction or to current magnitude. Examples: 52 appears in both ~19 A charging (L1 10→100 %) and ~19 A discharging (mowing); 50 only under heavier discharge; 53 under both 38 A L2 charging **and** idle (0 A) at high SOC/voltage (97.5 %, 82.7 V); 54 near-idle on L2. Derive charge/discharge from the signed current (bytes 6..7) instead. An earlier CONFIRMED {50 = discharge, 51 = idle, 52 = charge} reading fit the two short early captures but is contradicted by the longer L1/L2/idle ones. Across a full 13.75 h L2 charge + idle capture it dithered 51–53 the whole time (348 one-count flips), at 38 A and at 0 A alike, with no correlation to voltage, current, temperature or supply rail — it behaves like a noisy analog reading, not a state. Mirrored 99.9 % by `0x2810` byte 9. | 50–54; not a clean direction/level indicator |
+| 11     | u8      | `0x06` constant — UNKNOWN            | constant        |
 
 ### Peak data — DID cluster `0x2820`/`0x2828`/`0x2830`/`0x2838` (UDAN `0x06`)
 
@@ -177,12 +190,12 @@ Cross-checks against `0x0101`: top-1 entries match the cell-array max
 
 | Offset | Sample      | Field                                                      |
 |--------|-------------|------------------------------------------------------------|
-| 0      | 832,857,443 | TENTATIVE: lifetime counter (ms or epoch-like); ticks 1/s  |
+| 0      | 832,857,443 | **BMS RTC, seconds since 2000-01-01 00:00:00** in the local time of the PC that last set it — CONFIRMED. iBMS writes this field on connect (`2E 28 01 32 C5 4F 21` = 2026-12-28 16:47:29, the PC's clock at that moment) and the readback then tracks the PC clock to the second. |
 | 4      | 1,329       | Session uptime; zero at boot, ticks 1/s                    |
 | 8      | 3,873,795   | Accumulated charge time (1076 h) — **× 1 s/LSB CONFIRMED** via iBMS XLSX `(Dis)charged time 0x95` → `ACC. charge time(s)`: column advances 3,874,090 → 3,925,043 (+50,953 s = ~14.2 h) over a 7-day export, matching wire poll rate. |
 | 12     | 576,772     | Accumulated discharge / usage time (160 h) — **× 1 s/LSB CONFIRMED** same way (`ACC. discharge time(s)` 589,909 → 604,320 = +14,411 s ~ 4 h). |
 
-**Heartbeat byte:** byte 3 of the payload (low byte of the offset-0 u32)
+**Heartbeat byte:** byte 3 of the payload (low byte of the RTC u32)
 increments by 1 every ~1 s — this is the byte exported as the `Heartbeat`
 column in the iBMS System-state CSV.
 
@@ -193,14 +206,13 @@ column in the iBMS System-state CSV.
 | Offset | Type    | Field                                                 |
 |--------|---------|-------------------------------------------------------|
 | 0..1   | BE u16  | Cell count (= 20)                                     |
-| 2..3   | BE u16  | Cycle count (= 7) — TENTATIVE. iBMS XLSX `Device info. 0x92` → `Charging cycles` reads `0` across every row of two 7-day exports, so this u16 is **not** the same counter the vendor surfaces as "Charging cycles". Possibly a startup/reset count or a different internal cycle metric. |
+| 2..3   | BE u16  | NTC count (= 7) — TENTATIVE: sits beside the cell count and equals `0x0203` / `0x0100` bytes 15..16. Not a cycle counter (see bytes 10..11). |
 | 4..5   | BE u16  | Average cell voltage (mV) — r ≈ 1.000 vs mean(`0x0101`); mean error 0.3 mV |
 | 6      | u8      | Average cell temperature (°C = raw − 50) — matches round(mean(`0x0102`)) ≥99 % |
 | 7      | u8      | `0x00` padding                                        |
 | 8      | u8      | Cell-mV spread (mirrors `0x2800` byte 9)              |
 | 9      | u8      | Pack-current state code (mirrors `0x2800` byte 10; 99.9 % match) — meaning **UNKNOWN**; see the `0x2800` byte 10 note above and derive charge/discharge from the signed current instead |
-| 10     | u8      | `0x00` padding                                        |
-| 11     | u8      | `0x1E` constant (struct version tag)                  |
+| 10..11 | BE u16  | **Cycle count** — CONFIRMED against the iBMS System overview `Cycle Count` (34 = `0x0022`). The `0x1E` once read here as a "struct version tag" was the count at the time (30). The XLSX `Charging cycles` column that reads 0 is a different field. |
 | 12..15 | BE u32  | Accumulated charge capacity, **raw u32 = lifetime Ah** (one LSB per Ah delivered) — CONFIRMED. Cross-checked across a 13.9 h L1 charge (10 → 99 % SOC): integrating signed pack current from `0x2800` yields 269 Ah delivered; counter advanced raw 7763 → 8032 (+269). Match at × 1 Ah scale is <1 %; the documented × 0.01 Ah scale would have moved ~26,900 LSBs. The wire format may nominally be × 0.01 Ah resolution but the firmware quantizes to whole-Ah steps. **Independent second-source confirmation:** the iBMS XLSX `(Dis)charged energy 0x89` export's `Acc. charged energy/capacity` column advances 7763 → 8037 (+274 over 7 days) with explicit unit `AH` and scale `1` — same × 1 Ah/LSB. |
 | 16..19 | BE u32  | Accumulated discharge capacity, same scale convention as bytes 12..15 — **CONFIRMED** by the same XLSX export (`Acc. discharged energy/capacity` 8004 → 8154 = +150 Ah over 7 days, unit `AH` scale `1`). **In-capture cross-check:** a 15.5 min mow (97.5 → 92.4 % SOC, mean −59.5 A, peak −110 A) advanced the counter raw 8164 → 8179 (+15) while integrating signed pack current from `0x2800` yielded 14.2 Ah drawn — × 1 Ah/LSB matches within ~5 % (shunt vs whole-LSB quantization on a 15-LSB delta). The × 0.01 Ah scale would have moved ~1,420 LSBs. |
 
@@ -219,20 +231,19 @@ dual capture):
 
 | Byte    | Idle (charger off) | Active (charging) | Interpretation                          |
 |---------|--------------------|-------------------|-----------------------------------------|
-| 0       | `00`               | `02`              | Active-alarm count? (matches CSV "Alarm number" col) |
+| 0       | `00`               | `02`              | Status — `02` whenever a charger is present. **Not** an active-alarm count (see the full L2 charge note below) |
 | 1       | `00`               | `03`              | Status bit — set when charging engages   |
 | 2       | `00`               | `01`              | Static `01` once charger present         |
-| 3–4     | `00 00`            | `01 01`           | Status bits — set when charging engages  |
+| 3       | `00`               | `01`              | **Charge being delivered** — sets ~1 s after bytes 1 / 4, drops to `00` at charge termination while the charger stays plugged in (TENTATIVE: one full L2 charge) |
+| 4       | `00`               | `01`              | Status bit — set when charging engages, stays set after completion while plugged in |
 | 5–6     | `00 00`            | `02 EE..02 F1`    | **Charger output voltage, BE u16 × 0.1 V** — mirrors FF50 `data[0..1]` (75.0–75.3 V here). Tracks pack V while delivering. |
 | 7–8     | `00 00`            | `00 C7`           | **Charger output current, BE u16 × 0.1 A** — mirrors FF50 `data[2..3]` (19.9 A at `00 C7`). |
-| 9       | `00`               | dynamic           | UNKNOWN dynamic/status byte — not part of the FF50 mirror |
-| 10      | `00..D7`           | `00..D7`          | **1-Hz tick counter** (rolls 0x00..0xFF) |
-| 11      | `FF` → `53..56`    | `53..56`          | Slowly-varying u8 (semantics UNKNOWN; possibly time-remaining or temp) |
-| 12      | `FF`               | `00..FF` (varies) | UNKNOWN dynamic u8 (124 unique values in 144 polls) |
+| 9–10    | `00 00`            | counts up 1/s     | **Charging elapsed, BE u16 seconds** — CONFIRMED against the iBMS "Time charged" / "Charging elapsed" fields during a live 240 V charge (`01 A7` = 423 s ↔ `7m3s`) |
+| 11–12   | `FF FF`            | `53xx..56xx`      | **Remaining time, BE u16 seconds** — CONFIRMED against iBMS "Time to charge" / "Remaining" (`4E EF` = 20207 s ↔ `5h36m47s`); `FFFF` renders as `-` |
 | 13–20   | `00`               | `00`              | Reserved / zero                          |
 | 21      | `FF`               | `00`              | Status — `FF` when no charger, `00` during charge |
 | 22–23   | `00`               | `00`              | Reserved                                 |
-| 24      | `FF`               | `00`              | Status — same flip as byte 21            |
+| 24      | `FF`               | `00`              | Status — same flip as byte 21; goes `40` once the charger stops delivering (FF50 flags `08`). TENTATIVE: bytes 21–24 are the 4-byte charger fault status of the history `0x94` record |
 | 25      | `FF`               | `FC`              | Status — `FF` no charger, `FC` charging  |
 | 26–30   | `FF`               | `FF`              | True sentinels (constant)                |
 
@@ -240,12 +251,55 @@ dual capture):
 diagnostic-port (0x4000) and broadcast (FF50E5) frame capture: the
 Elcon status frame's BE-16 output voltage (bytes 5–6) and BE-16 output
 current (bytes 7–8). The FF50 fault-flag byte (`data[4]`) is **not**
-mirrored; see DOCUMENTATION.md §FF50E5 for the full frame layout.
+mirrored there; byte 24 appears to carry it in a different encoding (see
+the full L2 charge note below). DOCUMENTATION.md §FF50E5 has the full
+frame layout.
 
-**Implication for the UDAN `0x87 = DID 0x4000` mapping.** Byte 0 plausibly
-mirrors the CSV "Alarm number" column (count of active alarms), and the
+**`0x4000` feeds the System overview "Charge info" panel** (TENTATIVE). The
+iBMS polls it only on the System overview, Cell info and Charge info tabs,
+and that panel has exactly the fields this block carries: Charge conn,
+Charge state, Charger output (V), Charger output (A), Charging elapsed,
+Remaining. The elapsed / remaining assignment was first read off that field
+list and the idle `Not Connected / 0.0V / 0.0A / 0s / -` screenshot (all
+zero, bytes 11–12 `FF FF`), then checked against a live charge on
+2026-12-28: four screenshots of the System overview and Charge info pages,
+matched to a listen-only capture by save time, agree with bytes 9–10 and
+11–12 to within the 1–4 s between a poll and a screenshot (e.g. `4m39s` /
+`5h39m12s` on screen ↔ 277 s / 20353 s on the wire). In the same capture
+bytes 0–4 (`02 03 01 01 01` while charging) all dropped to `00` in the first
+poll after the charger was unplugged, as Connection / ON-OFF / State /
+CC-CV went to `Not Connected` / `Not Started` / `Not Charging` / `None`;
+which of the five bytes drives which field is still open. With the key off
+the BMS stopped answering about 1.5 s after the unplug (wake mask `0x0F50`
+went `02` → `00`).
+
+**Full L2 charge with live fault transitions** (dual capture, 2026-12-28:
+28.8 → 100 % SOC in 5 h 57 m, then 7.8 h plugged in idle, 49,492 polls):
+
+- **Byte 0 stayed `02` throughout** while broadcast `F108F3` went from no
+  fault to code 109 + 140, back to none, to 109 + 140 again, then added 102,
+  then 142–145 at termination. Byte 0 is therefore not a count of active
+  alarms.
+- Engage sequence at plug-in: bytes 0 / 2 first (`02 00 01 00 00`), bytes
+  1 / 4 0.5 s later (`02 03 01 00 01`), byte 3 one second after that
+  (`02 03 01 01 01`). At termination only byte 3 dropped; the rest held
+  for the whole plugged-in idle period.
+- Byte 24 went `00` → `40` 2 s after the BMS commanded stop, within one
+  poll of FF50 `data[4]` going `00` → `08`. The other candidate bytes
+  (21–23) stayed `00`. The AC unplug at the end (FF50 `0C`) fell just after
+  the last poll, so the `04` = `Abnormal Input Volt.` value known from the
+  history record was not seen here.
+- **Elapsed (bytes 9–10) keeps counting after the charge completes**, as
+  long as the charger is plugged in (21443 s at termination, 49488 s at the
+  last poll). Remaining (bytes 11–12) goes to `00 00` at termination, and
+  is recomputed from the present current: it jumped 1630 → 3186 s when the
+  current stepped 39 → 20 A and 1401 → 2828 s at 20 → 10 A. The initial
+  estimate was 20085 s against 21443 s actual.
+
+**Implication for the UDAN `0x87 = DID 0x4000` mapping.** Byte 0 was
+thought to mirror the CSV "Alarm number" column (count of active alarms), and the
 historical on-pack alarm CSV showing `ChgOV` + `ChgPackOV` as persistent
-Lvl 1 alarms is consistent with byte 0 = `0x02` in our capture (= 2
+Lvl 1 alarms was consistent with byte 0 = `0x02` in our capture (= 2
 alarms still active). But the rest of the 31-byte block is dominated by
 charging telemetry, not severity codes. Two possibilities remain open:
 
@@ -258,24 +312,88 @@ charging telemetry, not severity codes. Two possibilities remain open:
     block that UDAN tag `0x99` ("Charging state / ChgState — UNKNOWN")
     refers to.
 
-Still TENTATIVE. The 76-category Alarm CSV's per-byte-to-column mapping
-remains unresolved — a capture with a *new* fault firing (i.e. byte 0
-incrementing past `0x02`) is needed to pin it down. The newer XLSX
+The 2026-12-28 full L2 charge was the capture with *new* faults firing
+live, and byte 0 did not move (see above), so the "byte 0 = alarm count"
+half of the mixed-purpose reading is refuted and the mis-attributed-DID
+reading is the one left standing (TENTATIVE). The 76-category Alarm CSV's
+per-byte-to-column mapping remains unresolved. The newer XLSX
 export *does* contain rich alarm-history data — 2,942 rows with
 `Alarm number > 0` spanning **8 distinct categories** (LowSoc Lvl 3,
 ChgOV, ChgPackOV, DchgTdiff, DchgOV, DchgPackOV, ChargerComm,
-ChgTdiff) — but the iBMS RTC is unset,
-so XLSX timestamps cannot be aligned to a wire-trace clock. Resolving
+ChgTdiff) — but those rows predate any known RTC offset (the clock
+is only set when iBMS connects, see `0x2801`), so their timestamps cannot
+be aligned to a wire-trace clock. Resolving
 the byte-to-column order still requires a *time-aligned* dual capture
 where a fault transitions live on both the diagnostic-port frame and
 either the broadcast `F108F3` or the iBMS UI.
 
-### Charging — DID cluster `0x0900` + `0x0901` + `0x0902` (UDAN `0x94`)
+### Hlss (contactor) state — DIDs `0x0900` + `0x0901` + `0x0902` (CONFIRMED)
 
-Three DIDs polled in parallel during the Charge-info / BMS tab. Combined
-35 data bytes. The iBMS PC Utility's History → XLSX export confirms the
-`Charging 0x94` sheet has exactly **17 columns** (vendor-anchored, from
-a 10,536-row × 7-day export):
+Polled on the BMS tab ("Hlss state" table) and on the force-control page.
+Seven slots per DID; the UI shows five rows.
+
+| DID      | Data (B) | Format                                   | Sample (key on, idle)                         |
+|----------|----------|------------------------------------------|-----------------------------------------------|
+| `0x0900` | 7        | 7 × u8 state, `01` = Close, `00` = Open  | `01 00 01 00 00 00 00`                        |
+| `0x0901` | 14       | 7 × BE u16 feedback voltage, mV; `FFFF` = slot not fitted | `32 CA 00 00 32 E0 00 00 00 00 FF FF FF FF` |
+| `0x0902` | 14       | 7 × BE u16 feedback current (scale TENTATIVE: UI shows `0.000A`, only 0 observed) | all zero |
+
+| Slot | UI row        | Sample state | Sample feedback |
+|------|---------------|--------------|-----------------|
+| 0    | HSS1 (Main+)  | Close        | 13.002 V        |
+| 1    | HSS2          | Open         | 0.000 V         |
+| 2    | HSS3          | Close        | 13.024 V        |
+| 3    | HSS4          | Open         | 0.000 V         |
+| 4    | LSS1          | Open         | 0.000 V         |
+| 5–6  | (no row)      | `00`         | `FFFF`          |
+
+Slots 0–3 are anchored by a time-aligned screenshot: the two closed switches
+and their 13.002 V / 13.024 V feedback voltages match `0x0901` exactly.
+Slot 4 = LSS1 follows the UI row order (TENTATIVE — never seen closed).
+
+This cluster was previously read as the `Charging 0x94` record. The
+observations made under that reading still hold, re-labelled:
+
+- `0x0900` byte 0 going `01` → `00` at end of charge / unplug is **HSS1
+  (Main+) opening**, not a "Charger conn." enum. The post-CV L2 pattern
+  `00 00 01 …` is HSS1 open with HSS3 still closed.
+- The "opaque" paired u16s in `0x0901` (13100..13290 across the L1 and L2
+  charges, quantized to 11-LSB steps) are the HSS1 / HSS3 feedback voltage:
+  the 12 V rail at 13.1–13.3 V while charging. That is why they were
+  mains-invariant and absent from every export sheet.
+- `0x0901` bytes 10..13 `FF FF FF FF` are the two unfitted slots, not the
+  CC / CC2 resistance sentinels (those are in `0x0ED0` / `0x0ED1`).
+- `0x0901` bytes 3 and 7 cycling `{00, 0B, 16}` are the low bytes of the
+  HSS2 / HSS4 feedback (0, 11, 22 mV of noise on an open switch).
+
+`0x0905` (7 zero bytes) and `0x0962` (1 byte) are read only on the
+force-control page next to these — TENTATIVE: the per-slot Hlss and
+elec-lock force-control state.
+
+### Charge info tab — `0x0EA0`/`0x0EA1`, `0x0ED0`–`0x0ED2`, `0x2803`/`0x2804`, `0x0960`/`0x0961`
+
+Polled only while the Charge info tab is open (previously attributed to
+the Cell info tab as balancing / open-wire data).
+
+| DID      | Data (B) | Idle sample      | Charge info field(s)                                            | Confidence |
+|----------|----------|------------------|-----------------------------------------------------------------|------------|
+| `0x0ED0` | 4        | `FF FF 13 81`    | BE u16 **CC Resistance** (`FFFF` = Invalid) + BE u16 **CC voltage, mV** (4.993 V on screen) | CONFIRMED |
+| `0x0ED1` | 4        | `FF FF 13 81`    | Same for **CC2**                                                | CONFIRMED  |
+| `0x0ED2` | 4        | `00 00 00 00`    | CP PWM freq. (0 Hz) + CP PWM duty (0.0 %); scales unverified    | TENTATIVE  |
+| `0x0EA0` | 5        | `FF FF FF FF FF` | SCH_T1..T3 + FCH_T1..T2 charge-port temps, all Invalid          | TENTATIVE  |
+| `0x0EA1` | 10       | 10 × `FF`        | The matching five port voltages (BE u16), all Invalid           | TENTATIVE  |
+| `0x2803` | 4        | `FF FF FF FF`    | Two of Real cap remain / Chg cap / Time to charge               | TENTATIVE  |
+| `0x2804` | 5        | 5 × `FF`         | Remainder of the same group. Latched `FF 8A 8A FF FF` at the instant an L2 charge completed and held it while plugged in — meaning of 138 (or `0x8A8A`) UNKNOWN; `0x2803` stayed all `FF` | TENTATIVE  |
+| `0x0960`, `0x0961` | 1 each | `00`     | Elec. lock driving / actual state (`00` = Unlocked)             | TENTATIVE  |
+| `0x0ED6`, `0x0ED7` | —    | NRC `0x31`       | Requested by the tab, rejected by this pack                     | —          |
+
+The CC / CC2 voltage is the oscillating 4982–4998 value earlier logged as
+an "ADC self-check"; it is the ~5 V pull-up on an unconnected CC line. The
+TENTATIVE rows match the tab by field count and Invalid state only.
+
+For reference, the History → XLSX export's `Charging 0x94` sheet has
+exactly **17 columns** (vendor-anchored, from a 10,536-row × 7-day export).
+Its source DIDs are a mix of the rows above and `0x4000`:
 
 | Col | Name (vendor)                | Sample (active charge) | Dynamic? |
 |-----|------------------------------|------------------------|----------|
@@ -295,44 +413,110 @@ a 10,536-row × 7-day export):
 | 13  | Elec. lock state             | `Unlocked`             | constant |
 | 14–16 | Charger port temp. 01/02/03 | `Invalid`             | sentinel |
 
-So on this BMS variant only **5 columns ever change** (elapsed time +
-Charge Req. V/A + Charger Output V/A). The other 12 are either enum
-constants or sentinels. **No "CC voltage" or "CC2 voltage" column exists
-in `Charging 0x94`** — the screenshot-15 `CC voltage = 4.993 V` cell is
-sourced from a different DID (almost certainly `System state 0x93`,
-which has 51 columns including HV1..HV5 / DI1-2 / SW1-2 / Power volt /
-Hall calibration etc.) or rendered from a non-CSV-exposed field.
+### X700 IoT / DTU subsystem
 
-| DID      | Data (B) | Idle sample                                       | Active-charge behavior                           |
-|----------|----------|---------------------------------------------------|--------------------------------------------------|
-| `0x0900` | 7        | `01 00 01 00 00 00 00`                            | **Invariant** across multi-hour active charging on both L1 and L2. Byte 0 = `0x01` = "AC Chg" enum (CSV "Charger conn." column) — CONFIRMED. End-of-charge / unplug transitions byte 0 to `0x00`; post-CV the L2 trace also shows `00 00 01 00 00 00 00` (byte 2 still `0x01` while bytes 0..1 clear). Remaining bytes are TENTATIVELY the categorical enums that stay at their pack-default values on this BMS variant (Charger fault stat. = "Status", S2 state = "Open", Elec. lock state = "Unlocked"). |
-| `0x0901` | 14       | `33 0c 00 00 33 0c 00 00 00 00 ff ff ff ff`       | Bytes 0..1 BE and 4..5 BE are paired dynamic u16 values in a narrow 13100..13290 raw band across L1 (110 V) and L2 (240 V) — **invariant in mains**, ruling out any mains-V interpretation. Weak correlation during active charge: vs pack V r=0.41 L2 / 0.10 L1; vs OBC V r=0.42 L2; vs SOC r=0.42. **Confirmed not in any iBMS export sheet**: scanned all 51 columns of `System state 0x93` and all 17 columns of `Charging 0x94` (10,536+3,494 rows, 7-day window) — no column has values in the 13000..13300 range. These bytes are wire-only fields the iBMS doesn't surface. Both u16s are quantized to 11-LSB steps. Bytes 3 and 7 cycle through `{0x00, 0x0B, 0x16}` (3-state on L2; only `{00, 0B}` was observed on L1), mirrored across the two u16 blocks (byte 3 == byte 7 in ~71 % of samples) — heartbeat or paired status, UNKNOWN. Trailing 4 bytes (10..13) are **`FF FF FF FF` = CC Resistance + CC2 Resistance "Invalid" sentinels** (CSV value 65535) — CONFIRMED on L1, L2, and in the export. |
-| `0x0902` | 14       | `00 00 00 00 00 00 00 00 00 00 00 00 00 00`       | **Invariant all-zero** across multi-hour active charging on L1 and L2 — CONFIRMED. Consistent with the CSV showing 0 / "Invalid" for CP freq., CP duty, and the three Charger-port-temp columns on this pack variant. Unused fields padded to zero. |
-
-### X700 IoT subsystem — DIDs `0xA501`, `0xA502`, `0xA506`, `0xA507`, `0xA50E`
-
-The BMS contains a built-in cellular telemetry subsystem ("X700"). Visible
-in the iBMS UI but unprovisioned on the shipped Solectrac unit. Schema
-exposed (all fields empty in observed unit):
+The BMS contains a built-in cellular telemetry subsystem ("X700"), visible
+in the iBMS UI but unprovisioned on the shipped Solectrac unit. Config
+schema exposed by the UI (all fields empty in the observed unit):
 
 ```
 HWID, FWVersion, HWVersion, DeviceName, Host, Port,
 APN UserName, APN Password, MQTT UserName, MQTT Password
 ```
 
-UDAN message IDs `0x98` (WiFi info) and `0x9D` (WiFi / DTU) likely cover
-this data; explicit DID-to-field mapping UNKNOWN.
+The DIDs once listed here (`0xA501`, `0xA502`, `0xA506`, `0xA507`,
+`0xA50E`) are BMS identity strings — see "Identity" above.
 
-### Calibration tables — `0x30xx` / `0x40xx` (~80 DIDs)
+**`0x0620` — DTU status** (TENTATIVE). 18 bytes, polled only on the System
+overview tab, whose DTU panel is the only thing on that tab not covered by
+baseline DIDs. Idle sample `00 00 00 00 00 FF FF FF FF 00 00 …`: bytes
+5..6 `FFFF` and bytes 7..10 `FFFF0000` are the panel's `LAC 65535` and
+`CI 4294901760`; the leading zeros cover Running state (`Unknown`), voltage
+(`0.000V`) and signal (`0`). `0x0621` is requested alongside and rejected
+(NRC `0x31`). UDAN message IDs `0x98` / `0x9D` likely cover this data.
 
-Triggered by the SOC tab "Read" button: one-shot dump of ~80 DIDs in the
-`0x3010`, `0x3030`–`0x3093`, `0x30A0`–`0x30E6`, `0x3140`–`0x3153`,
-`0x4011`/`0x4012`, `0x4019`/`0x401A` ranges (plus `0x0E11`, `0x0E61`).
-Almost all responses are 35 B (32 B data after the `62 XX XX` header).
+### Calibration / alarm-threshold tables — `0x30xx` / `0x40xx` (~80 DIDs)
 
-Populate the iBMS Cap.config / SOC calib.config / HighSoc / LowSoc threshold
-tables. Numerically-paired DIDs (e.g. `0x3030`/`0x3031`) TENTATIVE:
-charge-vs-discharge or high-vs-low of the same parameter.
+Triggered by the "Read" button on the iBMS edit page (tabs SOC / Total
+volt. / Current / Cell volt. / Temp.): a one-shot dump of ~80 DIDs.
+
+**Alarm-threshold block layout (CONFIRMED).** Each 32-byte block is four
+alarm levels (LVL 1..4) × four BE u16:
+
+```
+[threshold] [recovery threshold] [delay × 0.01 s] [recovery delay × 0.01 s]
+```
+
+Threshold scale follows the quantity (pack V × 0.1, current × 0.1 A, cell
+V × 0.001, SOC × 0.1 %, temperature raw − 50 °C). An unused level is
+`FFFF` (shown as 65535), `8000` for currents (shown as −32768) or `00FF`
+for temperatures (shown as 255). Example, `0x3030`:
+`831 830 200 200 | 836 835 200 200 | 847 0 200 500 | FFFF×4` = LVL 1
+83.1 V / 83.0 V / 2 s / 2 s, LVL 2 83.6 / 83.5 / 2 / 2, LVL 3 84.7 / 0 / 2 / 5.
+
+Every block exists twice, at an even DID and the next odd one (`0x3030` /
+`0x3031`): the UI's **Sys. para** and **Cal. para** rows. The two are
+identical on this pack, so which is which is UNKNOWN (even = Sys. para is
+the guess, from read order).
+
+| DID (even)        | Fault                         | LVL 1 / 2 / 3 threshold              | Confidence |
+|-------------------|-------------------------------|--------------------------------------|------------|
+| `0x3030`, `0x3032` | ChgPackOV, DchgPackOV        | 83.1 / 83.6 / 84.7 V                 | CONFIRMED (pair order TENT) |
+| `0x3034`, `0x3036` | ChgPackVdiff, DchgPackVdiff  | unset (all `FFFF`)                   | TENTATIVE  |
+| `0x3040`, `0x3042` | ChgPackUV, DchgPackUV        | 63.9 / 61.9 / 59.9 V                 | CONFIRMED (pair order TENT) |
+| `0x3050`, `0x3052`, `0x3054` | AcChgOC, DcChgOC, FeedbackOC | 125.1 / 130.1 / 135.1 A     | CONFIRMED as a set; order within it UNKNOWN (identical values) |
+| `0x3056`          | DchgContOC                    | 300.1 / 400.1 / 450.1 A              | CONFIRMED  |
+| `0x3058`, `0x305A` | DchgTransOC, ChgCurAbnormal  | unset (`8000`)                       | TENTATIVE  |
+| `0x305C`, `0x305E` | ChgHeatOC, DchgHeatOC        | NRC `0x31` — UI shows `NA`           | TENTATIVE  |
+| `0x3070`          | not on a captured screenshot  | 49.9 / 49.9 / 9.9 (raw 499, 499, 99) | UNKNOWN    |
+| `0x3080`, `0x3082` | ChgOV, DchgOV (cell)         | 4.151 / 4.181 / 4.231 V              | LVL 1 value CONFIRMED live (below); labels TENTATIVE (tab rows not screenshotted) |
+| `0x3090`, `0x3092` | ChgUV, DchgUV (cell)         | 3.199 / 3.099 / 2.999 V              | CONFIRMED (pair order TENT) |
+| `0x30A0`, `0x30A2` | ChgVdiff, DchgVdiff (cell)   | 0.301 / 0.401 / 0.701 V              | CONFIRMED (pair order TENT) |
+| `0x30B0`          | ChgOT                         | 51 / 54 / 56 °C                      | CONFIRMED  |
+| `0x30B2`          | DchgOT                        | 51 / 56 / 61 °C                      | CONFIRMED  |
+| `0x30C0`          | ChgUT                         | −1 / −3 / −6 °C                      | CONFIRMED  |
+| `0x30C2`          | DchgUT                        | −1 / −11 / −21 °C                    | CONFIRMED  |
+| `0x30D0`, `0x30D2` | ChgTdiff, DchgTdiff          | 9 / 11 / 21 °C                       | CONFIRMED (pair order TENT) |
+| `0x30D4`, `0x30D6`, `0x3060` | —                  | NRC `0x31`                           | —          |
+| `0x30E3`          | HighSoc                       | 100.1 / 100.1 / 101.1 %              | CONFIRMED  |
+| `0x30E5`          | LowSoc                        | 14.9 / 14.9 / 14.9 %                 | CONFIRMED  |
+
+**Two LVL 1 thresholds seen tripping live** (full L2 charge dual capture,
+2026-12-28), each against the broadcast `F108F3` bitmap:
+
+- **Cell ChgOV 4.151 V** — `F108F3` byte 2 = `04` (code 109 "Battery over
+  voltage") plus byte 7 bit 0 (140) asserted within 1 s of the top cell
+  (`0x2820`) first reading 4151 mV, cleared 3.4 s later once the current
+  step-down had pulled that cell to 4148 mV, and re-asserted for good when
+  it reached 4151 mV again 9 min later.
+- **ChgPackOV 83.1 V** — byte 0 = `10` (code 102 "Total voltage is too
+  high") asserted 2–3 s after `0x2800` pack voltage first read 83.1 V,
+  consistent with the 2 s delay in `0x3030`. The top cell was at 4157 mV,
+  short of any cell threshold.
+
+Both 2-bit pairs read `01`, which fits the pair carrying the alarm level
+(TENTATIVE — LVL 2 / 3 never reached; the charge terminated at a top cell
+of 4180 mV, 1 mV under ChgOV LVL 2).
+
+Where a Chg / Dchg pair has different values (`0x30B0`/`B2`, `0x30C0`/`C2`)
+the lower DID is the charge variant; the "pair order TENT" rows assume the
+same.
+
+The dashboard's "Limits" section reads the even DID of each table above
+once at startup and shows it against the live value it guards (pack V, pack
+current, max / min cell, max / min NTC, SOC).
+
+Other blocks in the dump:
+
+| DID      | Data                                         | Meaning                                                  | Confidence |
+|----------|----------------------------------------------|----------------------------------------------------------|------------|
+| `0x0E11` | 6 × BE u16: `1000 1003 1001 1001 1000 1000`  | B+, HV1..HV5 **gain error** × 0.1 % (100 / 100.3 / 100.1 / 100.1 / 100 / 100) | CONFIRMED |
+| `0x0E61` | BE u16 `990`                                 | **Shunt gain error** × 0.1 % (99)                        | CONFIRMED  |
+| `0x3010` | `01 01`, `1000`, `1000`                      | 2 flag bytes, then Pack chg / dchg efficiency factor × 0.1 % (100 / 100) | TENTATIVE |
+| `0x30E0` | `3000`, `753`                                | Capacity × 0.1 Ah (300.0) and remaining capacity × 0.1 Ah (75.3 = 300 Ah × the 25.1 % shown SOC) | TENTATIVE |
+| `0x30E1` / `0x30E2` | 15 × BE u16, starting `3900 3300 100 6000` | SOC calib. config: avg cell V to trigger full calib (3.9 V), to trigger MT calib (3.3 V), SOC THR for MT calib (10 %), empty calib delay (60 s). The rest (`846 300 100 830 846 1500 100 830 50 60 1000`) looks like AC / DC charge request V and A (84.6 V, 30.0 A, 150.0 A) | first four CONFIRMED, rest TENTATIVE |
+| `0x4011`/`12`, `0x4019`/`1A` | 8 × BE u16                 | Repeat slices of the `0x30E1` tail                       | UNKNOWN    |
+| `0x3140`–`0x3143`, `0x3150`–`0x3153` | 8 × BE u16 (`50 60 1000 1000 55 55 1000 1000`; `90 60 …  85 55 …`) | Not on a captured screenshot | UNKNOWN |
 
 ### `0x28xx` address-space map
 
@@ -345,9 +529,9 @@ The `0x28xx` range is segmented by purpose, not a single state block:
 | `0x2810`           | (Dis)charged energy                              |
 | `0x2820` / `0x2828`| Peak data — max-V / min-V                        |
 | `0x2830` / `0x2838`| Peak data — max-T / min-T                        |
-| `0x2832` / `0x283A`| Empty on this pack — TENTATIVE: subsystem-2 slots |
+| `0x2832` / `0x283A`| Rejected (NRC `0x31`) on every baseline poll — TENTATIVE: subsystem-2 slots |
 | `0x2850`           | UNKNOWN 2-byte block                             |
-| `0x2803`, `0x2804` | Cell-level extremum / index (Cell info tab)      |
+| `0x2803`, `0x2804` | Charge info tab capacity / time fields (TENTATIVE; all `FF` when idle) |
 
 ### Pack topology — DIDs `0x0202` and `0x0205` (CONFIRMED static)
 
@@ -370,90 +554,114 @@ Two findings:
   physical channels 0, 1, 2, 4, 5, 6, 7 only. Aligned with the 7-populated
   layout in `0x1620` and J1939 `F155F3..F15EF3`.
 
-### BMU on-board telemetry — DIDs `0x0E00`, `0x0E40`, `0x1600`, `0x1620` (CONFIRMED layouts)
+### BMU on-board telemetry — BMS tab DIDs
 
-The BMS-tab DIDs that surface internal sensor state. All four have explicit
-byte layouts now:
+All anchored against a time-aligned screenshot of the iBMS BMS tab.
 
-#### `0x0E00` — HV detection (12 data bytes)
+#### `0x0E00` — HV detection (12 data bytes, CONFIRMED)
+
+Six BE u16 × 0.1 V; `FFFF` = Invalid.
+
+| Offset | Field        | Sample (`02 CC 02 CD 00 01 00 01 FF FF FF FF`) |
+|--------|--------------|------------------------------------------------|
+| 0..1   | B+           | 71.6 V                                         |
+| 2..3   | HV1 (Main+)  | 71.7 V — matches F100F3 within 0.1 V           |
+| 4..5   | HV2          | 0.1 V                                          |
+| 6..7   | HV3          | 0.1 V                                          |
+| 8..9   | HV4          | Invalid                                        |
+| 10..11 | HV5          | Invalid                                        |
+
+(Bytes 0..3 were earlier read as "HV1 twice" and 4..7 as state flags.)
+
+#### `0x0E40` — Shunt state (7 data bytes, CONFIRMED)
+
+| Offset | Type   | Field                         | Sample (`FF FB FD FF F4 00 02`) |
+|--------|--------|-------------------------------|---------------------------------|
+| 0..1   | i16 BE | Shunt current × 10 (A), before zero calibration | −0.5 A      |
+| 2      | u8     | UNKNOWN                       | `FD` constant                   |
+| 3..4   | i16 BE | Zero-current calib × 10 (A)   | −1.2 A                          |
+| 5..6   | u16 BE | Zeroing range × 10 (A)        | 0.2 A                           |
+
+Same sign convention as `0x2800` (positive = charging). `0x2800` pack
+current equals this reading plus the zero calib (−0.5 + −1.2 = −1.7 A on
+the screenshot), which is the constant offset seen across the 14-hour
+charge capture (r = 0.9991, ~+1.4 A). This DID was previously labelled
+"Hall current"; the Hall sensors are `0x0E70` / `0x0E71`. Use `0x2800` as
+the authoritative pack current.
+
+#### `0x0E70`, `0x0E71` — Hall1 / Hall2 state (8 data bytes each)
+
+Sample `00 00 00 00 00 0A 00 00` for both. UI columns: Current, Monitor
+point voltage, Zeroing range, Zero-current calib.
+
+| Offset | Type   | Field                       | Confidence |
+|--------|--------|-----------------------------|------------|
+| 4..5   | u16 BE | Zeroing range × 10 (A) = 1.0 A | CONFIRMED |
+| 0..1, 2..3, 6..7 | 16-bit | Current, monitor voltage, zero calib — all zero, so order TENTATIVE | TENTATIVE |
+
+`0x0E72` (Hall3) is rejected with NRC `0x31`.
+
+#### `0x1600` — BMU on-board voltages (22 data bytes)
 
 | Offset | Type   | Field                                | Notes |
 |--------|--------|--------------------------------------|-------|
-| 0..1   | u16 BE | HV1 pack voltage × 10 (V)            | Matches F100F3 data[1] decode within 0.1 V across the dual-bus capture |
-| 2..3   | u16 BE | HV1 pack voltage × 10 (V) — duplicate | Always equal to bytes 0..1 in observed captures |
-| 4..7   | bytes  | State flags (UNKNOWN)                | Idle: `00 01 00 01` |
-| 8..11  | u32    | Sentinel `0xFFFFFFFF`                | "Not present" |
+| 0..1   | u16 BE | `BCU_POWER_SUPPLY_VOLTAGE` × 1000 (V) — CONFIRMED | 12.741 V on screen; 12.66 – 12.79 V across captures |
+| 2..21  | 10 × u16 | All `0x0000` on this pack          | The UI's other columns (MCU, Peripheral, Insulation 5V, Hall 5V, HV ADC2, PSU_5V) all read 0.000 V |
 
-#### `0x0E40` — Hall current sensing (7 data bytes)
+#### `0x1620` — BMU on-board temps (7 data bytes, CONFIRMED)
 
-| Offset | Type   | Field                                | Notes |
-|--------|--------|--------------------------------------|-------|
-| 0..1   | i16 BE | Hall current × 10 (A)                | Same sign convention as 0x2800 pack_a: positive = charging into pack, negative = discharge. In the 14-hour charge capture, 30,234 paired 0x0E40/0x2800 samples correlate at r=0.9991 and Hall reads ~+1.4 A above 0x2800. Earlier driving captures show larger transient residuals. |
-| 2..6   | bytes  | Constant `FD FF F4 00 02`            | Likely calibration / status — UNKNOWN |
+One temp per byte, °C = raw − 50. Sample `00 44 44 00 00 41 00`:
 
-The Hall current and 0x2800 shunt current use the same sign convention but
-are not interchangeable: they agree at steady-state and through the long
-charge, but track different waveforms during rapid driving current changes.
-Use 0x2800 as the authoritative pack current; treat 0x0E40 as a cross-check
-/ sensor-health indicator.
+| Offset | UI column                          | Sample                        |
+|--------|------------------------------------|-------------------------------|
+| 0      | Board NTC temp.                    | −50 °C (raw 0 = not fitted)   |
+| 1      | Temp. in RTC                       | 18 °C                         |
+| 2      | Temp. within ADC1 for HV detection | 18 °C                         |
+| 3      | Temp. within ADC2 for HV detection | −50 °C (raw 0 = not fitted)   |
+| 5      | ADC temp. of shunt                 | 15 °C                         |
+| 4, 6   | no column                          | `00`                          |
 
-#### `0x1600` — BMU power-supply rail (22 data bytes)
+Byte 0 is **not** a `BoardTempNum` count, and bytes 1..6 are not stub
+values: the `47 47 00 00 45 00` seen in earlier captures is RTC 21 °C,
+ADC1 21 °C, shunt 19 °C. These are chip-internal temperatures, so reading
+a few °C above the pack NTCs is expected.
 
-| Offset | Type   | Field                                | Notes |
-|--------|--------|--------------------------------------|-------|
-| 0..1   | u16 BE | BMU 12 V rail × 1000 (V)             | Observed 12.66 – 12.79 V across captures |
-| 2..21  | bytes  | All `0x00` on this pack              | Likely other rails not populated |
-
-#### `0x1620` — BMU on-board NTC temps (7 data bytes)
-
-| Offset | Type  | Field                                | Notes |
-|--------|-------|--------------------------------------|-------|
-| 0      | u8    | `BoardTempNum` — count of valid temps | `0x00` on this pack |
-| 1..6   | u8 × N | First `N` bytes are temps; °C = raw − 50 | Bytes beyond the count are firmware-default stubs and must be ignored |
-
-`BoardTempNum` is always `0` on this pack — the BMS-side board-temperature
-feature is not configured on the India 72V 300Ah Solectrac variant, and
-the iBMS PC tool reflects this by exporting no `BoardTemp` CSV
-(inventory under "Historical CSV exports" in the appendix lists 10
-sheets, none of them BoardTemp). The trailing bytes carry a constant stub
-pattern (`47 47 00 00 45 00` across every observed capture); decoding
-those as live temps gives plausible-looking but spurious 17–21 °C
-readings even when ambient is 15 °C. The decoder gates on byte 0 and
-returns an empty list when count is zero.
-
-### Battery config — DID `0x0100` (CONFIRMED layout, partial field names)
+### Battery config — DID `0x0100` (CONFIRMED)
 
 35-byte static payload, read once per session. Defines the pack's nameplate
 ratings and topology. Sample from the full L1 10→100 % charge capture:
 
 ```
-06 0B B8 13 88 02 D0 05 DC 01 A0 00 14 00 14 00 07
+06 0B B8 13 88 02 D0 05 DC 01 2C 00 14 00 14 00 07
 01 F4 03 E8 00 00 00 00 10 CC 0A 8C 00 71 00 00 13 88
 ```
 
-Dashboard currently decodes only the first 21 bytes:
+Field names are the iBMS System overview "System config" labels, matched
+value-for-value against a screenshot:
 
-| Offset | Type    | Value (this pack) | Field                                        | Status |
+| Offset | Type    | Value (this pack) | Field (iBMS label)                           | Status |
 |--------|---------|-------------------|----------------------------------------------|--------|
-| 0      | u8      | `0x06`            | Chemistry enum (LFP candidate)                | TENT   |
+| 0      | u8      | `0x06`            | Batt. type — `NiCoMn`                         | CONFIRMED |
 | 1..2   | BE u16  | 3000 → 300.0 Ah   | Rated capacity (× 0.1 Ah)                     | CONFIRMED |
-| 3..4   | BE u16  | 5000 → 500.0 A    | Rated current (× 0.1 A)                       | TENT   |
-| 5..6   | BE u16  | 720 → 72.0 V      | Rated voltage (× 0.1 V) — 20 cells × 3.6 V nominal | CONFIRMED |
-| 7..8   | BE u16  | 1500 → 150.0      | Field@7 (×0.1)                                | TENT   |
-| 9..10  | BE u16  | 416 → 41.6        | Field@9 (×0.1)                                | TENT   |
-| 11..12 | BE u16  | 20                | Series cell count — matches `0x0101` length / 2 | CONFIRMED |
-| 13..14 | BE u16  | 20                | Field@13 — value equals series count, **does not fit "parallel strings"** (capacity math implies parallel = 1; see below) | TENT |
-| 15..16 | BE u16  | 7                 | NTC probe count — matches `0x0102` length and `0x0205` map | CONFIRMED |
-| 17..18 | BE u16  | 500 → 50.0        | Field@17 (×0.1)                               | TENT   |
-| 19..20 | BE u16  | 1000 → 100.0 %    | Initial SOC (× 0.1 %) candidate                | TENT   |
-| 21..34 | 14 B    | (see hex above)   | Unmapped tail; currently ignored by dashboard  | UNKNOWN |
+| 3..4   | BE u16  | 5000 → 500.0 A    | Rated current (× 0.1 A)                       | CONFIRMED |
+| 5..6   | BE u16  | 720 → 72.0 V      | Rated voltage (× 0.1 V)                       | CONFIRMED |
+| 7..8   | BE u16  | 1500 → 150.0 A    | Rated DC current (× 0.1 A)                    | CONFIRMED |
+| 9..10  | BE u16  | 300 → 30.0 A      | Rated AC current (× 0.1 A)                    | CONFIRMED |
+| 11..12 | BE u16  | 20                | series                                        | CONFIRMED |
+| 13..14 | BE u16  | 20                | `parallel` — the UI's label, though the pack is physically 20S1P (see below) | CONFIRMED (label) |
+| 15..16 | BE u16  | 7                 | NTC count                                     | CONFIRMED |
+| 17..18 | BE u16  | 500 → 50.0 %      | Initial SOC (× 0.1 %)                         | CONFIRMED |
+| 19..20 | BE u16  | 1000              | Not shown in the UI                           | UNKNOWN |
+| 21..34 | 14 B    | (see hex above)   | Unmapped tail; ignored by dashboard           | UNKNOWN |
+
+An earlier revision of this table showed bytes 9..10 as `01 A0` (41.6);
+every capture on disk has `01 2C`.
 
 Capacity cross-check: a 13.9 h L1 charge delivered 269 Ah for a 10.2 → 99.0 %
 SOC sweep (88.8 %), implying pack capacity ≈ 303 Ah. That matches 300 Ah rated
 × 1 parallel within 1 %, so the pack is **20S1P** with ~300 Ah cells.
-Consequently the field at bytes 13..14 (reading 20) cannot be a parallel-string
-count — it duplicates the series-count value and the actual field meaning is
-unknown.
+Consequently the field at bytes 13..14 (reading 20) is not a physical
+parallel-string count, whatever the iBMS label says.
 
 ### DIDs observed but not yet identified
 
@@ -462,17 +670,17 @@ These are polled by the iBMS but not yet mapped to a known UDAN message:
 | Range                                                  | Notes |
 |--------------------------------------------------------|-------|
 | `0x0103`–`0x0105`                                      | Mostly empty; `0x0100` decoded above |
-| `0x0200`, `0x0201`, `0x0203`, `0x0204`, `0x0206`–`0x020B` | Mostly empty; `0x0202` and `0x0205` decoded above |
-| `0x0620`, `0x0621`, `0x0648`                           | Mostly-empty sub-block, UNKNOWN |
-| `0x0641`–`0x0647`                                      | Per-channel 1-byte values (7 total), UNKNOWN |
-| `0x0E21`                                               | UNKNOWN small value |
+| `0x0200`, `0x0201`, `0x0203`, `0x0204`, `0x0206`–`0x020B` | `0x0200` = `00 14` (cell count 20) and `0x0203` = `00 07` (NTC count 7), TENTATIVE; rest empty. `0x0202` and `0x0205` decoded above |
+| `0x0620`                                               | DTU status — see "X700 IoT / DTU subsystem" |
+| `0x0621`, `0x0641`–`0x0648`, `0x064E`, `0x064F`, `0x0670`, `0x0671` | All rejected with NRC `0x31` on this pack. `0x0648` is in the baseline set, so the iBMS eats one NRC per cycle. (Earlier "1-byte values" / "3 B responses" were the 3-byte negative response `7F 22 31`.) |
+| `0x0E21`                                               | 6 × `FF`, baseline. TENTATIVE: the System overview's `Insulation+ res.` / `Insulation- res.`, both `Invalid` |
+| `0x2850`                                               | `00 00`, baseline. TENTATIVE: alarm count behind the status bar's `Alarm: No Fault` |
+| `0x0106`                                               | `A0 00`, bootstrap + baseline — UNKNOWN |
 | `0x0F50`                                               | 1-byte response — **`WakeupSignal` 5-bit mask CONFIRMED**. Anchored against the iBMS XLSX `System state 0x93` → `Wake-up signal` column. Bit assignment: bit 0 = KL15, bit 1 = OBC, bit 2 = RTC, bit 3 = CP, bit 4 = CAN. Observed raw values across the 7-day export decode cleanly: `0x01` = `KL15` (4435 rows), `0x02` = `OBC` (10518 rows), `0x03` = `KL15 OBC` (26 rows, transitions), `0x1F` = `KL15 OBC RTC CP CAN` (1 row, full-wake transient). Previous "0x03 transient" interpretation matches: it was always KL15+OBC together, never a third enum value. |
-| `0x0F60`, `0x0F10`                                     | 3-byte constants (`07 00 80` and `00 01 00` respectively) in KL15 captures; sit next to `0x0F50` in the "On-board volt" sub-tab — possibly KL15/OBC/RTC rail voltages or wake-related status. |
-| `0x0F30`                                               | 4 bytes, toggles between `00 00 00 00` and `00 0B 00 00` with byte 1 flipping briefly to `0x0B` — signal-detection event flag. |
-| `0x0E70`–`0x0E72`, `0x0EF0`                            | Signal detection / on-board rails — all-zero in observed captures |
-| `0x0EA0`, `0x0EA1`                                     | Cell info tab — balancing. Both all-`0xFF` in observed captures (no balancing active; cell delta < 11 mV) |
-| `0x0ED0`–`0x0ED7`                                      | Open-wire / cell-monitor flags. Of 8 DIDs only `0x0ED0`, `0x0ED1`, `0x0ED2`, `0x0ED5` respond on this pack; `0x0ED3`/`0x0ED4`/`0x0ED6`/`0x0ED7` return no response. `0x0ED0`/`0x0ED1` 4-byte payloads: bytes 0..1 `FF FF` (no-fault sentinel mask), bytes 2..3 BE u16 oscillating in a narrow 4982–4998 range, with 30,234 normal `FFFF13xx` responses in the 14-hour charge capture (purpose UNKNOWN — likely a per-DID ADC self-check reading; not a counter, not monotonic). `0x0ED2` and `0x0ED5` are all-zero on this pack |
-| `0x0960`, `0x0961`, `0x0905`, `0x0962`                 | UNKNOWN |
+| `0x0F60`                                               | `07 00 80`, baseline — UNKNOWN |
+| `0x0F10`, `0x0EF0`, `0x0F30`                           | `00 01 00` / `00 00` / `00 00 00 00` (byte 1 of `0x0F30` has been seen flip to `0x0B`). BMS-tab only; between them they feed the "Signal detection" row (Analog `-`, Digital `Low`, Switch `Open`) — per-DID mapping UNKNOWN |
+| `0x0ED5`                                               | Answers all-zero when polled directly; not requested by iBMS v3.1.8 — UNKNOWN |
+| `0x0905`, `0x0962`                                     | Force-control page only — see the Hlss section |
 
 ---
 
@@ -498,12 +706,12 @@ capture):
 | `0x2828` top-1 min-cell tuple              | `F102F3` data[3..4] BE + data[6]     | Min cell mV + 1-based cell number         |
 | `0x2830` top-1 max-temp tuple              | `F104F3` data[0] + data[2]           | Max module °C + 1-based probe number      |
 | `0x2838` top-1 min-temp tuple              | `F104F3` data[1] + data[3]           | Min module °C + 1-based probe number      |
-| `0x4000` byte 0 (active-alarm count, TENTATIVE) | `F108F3` (active fault bitmap)  | `F108F3` is the authoritative broadcast bitmap; `0x4000`'s relationship to alarms is now questioned — see the `0x4000` section above. |
-| `0x4000` bytes 5..8 (charger telemetry block) | `FF50E5` `data[0..3]`         | Charger output V (BE u16 × 0.1 V) + output I (BE u16 × 0.1 A); the FF50 fault-flag byte is not mirrored; `0x4000` byte 9 remains UNKNOWN |
+| `0x4000` byte 0 (**not** an alarm count) | `F108F3` (active fault bitmap)  | `F108F3` is the authoritative broadcast bitmap; `0x4000` byte 0 did not follow it through live fault transitions — see the `0x4000` section above. |
+| `0x4000` bytes 5..8 (charger telemetry block) | `FF50E5` `data[0..3]`         | Charger output V (BE u16 × 0.1 V) + output I (BE u16 × 0.1 A); the FF50 fault-flag byte is not mirrored bit-for-bit (byte 24 = `40` tracks FF50 flags `08`, TENTATIVE); bytes 9..12 are elapsed / remaining seconds, which FF50 does not carry |
 
 The diagnostic-port DIDs expose the **full** BMS internal state (cell
 extrema as top-4 sorted tuples, calibration tables, identity blocks,
-balancing/open-wire flags, etc.), while the J1939 broadcast surface
+contactor and charge-port state, etc.), while the J1939 broadcast surface
 only re-publishes the summary signals listed above. Anything in the
 "DIDs observed but not yet identified" section or the `0x30xx`/`0x40xx`
 calibration cluster has **no known broadcast equivalent**.
@@ -534,7 +742,7 @@ Identity, alarm state, SOH, cell spread, and cycle counters are the
 fields worth diffing; SOC, current, and timings differ on every cycle.
 
 Add `--probe` to also read every DID documented below but not in the
-regular poll set (calibration tables `0x30xx`/`0x40xx`, X700 IoT config,
+regular poll set (calibration tables `0x30xx`/`0x40xx`,
 the unmapped `0x01xx`/`0x02xx`/`0x06xx`/`0x0Exx`/`0x09xx` ranges) once
 at startup. The raw hex lands under `probe` keyed by DID, undecoded; most
 of these blocks are static, so a byte-level diff between two packs is
@@ -554,8 +762,9 @@ python3 bms/solectrac-bms-export.py --interface slcan --channel /dev/cu.usbmodem
 python3 bms/solectrac-bms-export.py --replay ibms-history.asc -o export.xlsx
 ```
 
-Everything below was derived from one capture of an iBMS export plus the
-XLSX it produced, then cross-validated: decoding the captured pages
+Everything below was derived from a capture of an iBMS v3.1.8 export plus the
+XLSX it produced, then cross-validated (and checked again against an older
+month-long export capture from 2026-05 with real charging and alarms): decoding the captured pages
 reproduces every row of the iBMS file cell-for-cell (2,170 common
 timestamps × 10 sheets, 0 differing), and a live export with the script
 matched the same file for the overlapping day.
@@ -625,17 +834,17 @@ every 1 s (one observation, TENTATIVE).
 | `0x08` | 51  | subsys count u8, subsys id u8, pack V u16 ×0.1, current i16 ×0.1 A (− = discharge), cell count u16, start index u16 (1-based; iBMS shows −1), cells-in-frame u8, cell mV u16 × n |
 | `0x09` | 11  | subsys count u8, subsys id u8, probe count u16, temp u8 − 40 °C × n |
 | `0x06` | 14  | max-V (subsys u8, cell u8, mV u16), min-V (same), max-T (subsys u8, probe u8, u8 − 40), min-T (same) |
-| `0x87` | 2+2n | alarm count u16, then per alarm: id u8 (0-based column index in the sheet, e.g. `0x23` = `LowSupplyPwr`), level u8 |
+| `0x87` | 2+2n | alarm count u16, then per alarm: id u8, level u8. Ids `0x00` ChgOV, `0x01` DchgOV, `0x04` ChgPackOV, `0x05` DchgPackOV, `0x08` ChgPackVdiff, `0x23` LowSupplyPwr equal the 0-based sheet column index, but `0x88` = ChargerComm (column 52), so the mapping is not the column index throughout; other ids UNKNOWN |
 | `0x89` | 22  | twice (charge, discharge): type u8 (`1` = AH), unit u16 ×0.01, this-time u32, accumulated u32 |
 | `0x95` | 10  | sub-length u16, accumulated charge s u32, accumulated discharge s u32 |
-| `0x93` | 54  | sub-length u16, heartbeat u8, supply mV u16, reset source u8, shown SOC u16 ×0.1, real SOC u16 ×0.1, integral ratio u16, SOH u16 ×0.1, 3× insulation kΩ u16, system state u8, wake-up mask u8 (same bits as DID `0x0F50`), Acc V / HVBPOS / HV1–HV5 u16 ×0.1 (`FFFF` = Invalid), DI1 DI2 SW1 SW2 u8, 9 fault bytes (`FF` = NoFault), empty-cal u8, full-cal u8, relay count u8, relay state u8 × 2 |
-| `0x94` | 30  | sub-length u16, charger conn u8, elapsed s u16, req V u16 ×0.1, req A u16 ×0.1, out V u16 ×0.1, out A u16 ×0.1, bytes 13–17 fault status + S2 state (TENTATIVE split: u32 + u8), CC Ω u16, CC2 Ω u16, bytes 22–26 CP freq / CP duty / lock state (TENTATIVE split: u16 + u16 + u8), 3× port temp u8 − 40 (`FF` = Invalid) |
+| `0x93` | 54  | sub-length u16, heartbeat u8, supply mV u16, reset source u8, shown SOC u16 ×0.1, real SOC u16 ×0.1, integral ratio u16, SOH u16 ×0.1, 3× insulation kΩ u16, system state u8, wake-up mask u8 (same bits as DID `0x0F50`), Acc V / HVBPOS / HV1–HV5 u16 ×0.1 (`FFFF` = Invalid), DI1 DI2 SW1 SW2 u8, 9 fault bytes (`FF` = NoFault, otherwise an alarm id as in `0x87`), empty-cal u8, full-cal u8, relay count u8, relay state u8 × 2 |
+| `0x94` | 30  | sub-length u16, charger conn u8, elapsed s u16, req V u16 ×0.1, req A u16 ×0.1, out V u16 ×0.1, out A u16 ×0.1, bytes 13–16 charger fault status (byte 16 = `04` → `Abnormal Input Volt.`, seen for ~45 s after AC was unplugged mid-charge — CONFIRMED; bytes 13–15 always zero, so the field width is TENTATIVE), byte 17 S2 state, CC Ω u16, CC2 Ω u16, bytes 22–26 CP freq / CP duty / lock state (TENTATIVE split: u16 + u16 + u8), 3× port temp u8 − 40 (`FF` = Invalid) |
 | `0x92` | 114 | sub-length u16, releaseName char[30], SCID char[40], custom-info ver u16, FW zone u8, up time u32 (reads 10010 where iBMS shows 10 — ms, TENTATIVE), mode u8, charging cycles u16, FWID char[16], BurnID char[16] |
 | `0x82` | 70  | VIN char[16], device count u16, then twice: HWID byte[16], FW version char[10] |
 
 Enum values seen so far: reset source `1` = Powered On; system state
 `2` = Discharging, `3` = Charging; charger conn `2` = AC Chg; S2 `0` =
-Open; lock `0` = Unlocked; relay `1` = Close; calibration `0` = Not
+Open; lock `0` = Unlocked; relay `0` = Open, `1` = Close; calibration `0` = Not
 Triggered; mode `6` = Calibrating. Other values are UNKNOWN and the script
 writes them as raw numbers. Sheet columns with no backing bytes (`HALL …`,
 `SOC … count`, `P- VOL` …) are constants iBMS fills in.
@@ -646,10 +855,13 @@ writes them as raw numbers. Sheet columns with no backing bytes (`HALL …`,
 |-------------------------------|-----------|-----------------------------------------------------------------------|
 | Bootstrap (~0.5 s)            | one-shot  | See §"Connection bootstrap" steps 1–11                                |
 | Baseline (continuous)         | ~1 Hz     | ~30 DIDs covering identity + per-cell + pack state + peak data + counters + alarms |
-| Cell info tab (additive)      | ~1 Hz     | `0x0EAx`, `0x0EDx`, `0x2803`/`0x2804`, `0x096x`                       |
-| BMS tab (additive)            | ~1 Hz     | `0x0900`–`0x0902`, `0x0E00`/`0x0E40`/`0x0E7x`/`0x0Exx`/`0x0Fxx`, `0x1600`/`0x1620`, `0xA50x` (X700), `0x064x` |
-| SOC tab Read                  | one-shot  | ~80 calibration DIDs in `0x30xx` / `0x40xx`                           |
-| Late-session routine burst    | ~1 Hz, transient | `31 01 F0 09`–`31 01 F0 11`, plus `0x0905`/`0x0962`/`0x064E`/`0x067x` — trigger UNKNOWN |
+| System overview (additive)    | ~1 Hz     | `0x4000`, `0x0620` (+ `0x0621`, NRC)                                  |
+| Cell info tab (additive)      | ~1 Hz     | `0x4000` only                                                         |
+| Charge info tab (additive)    | ~1 Hz     | `0x4000`, `0x0EA0`/`0x0EA1`, `0x0ED0`–`0x0ED2` (+ `0x0ED6`/`0x0ED7`, NRC), `0x2803`/`0x2804`, `0x0960`/`0x0961` |
+| BMS tab (additive)            | ~1 Hz     | `0x0900`–`0x0902`, `0x0E00`/`0x0E40`/`0x0E70`–`0x0E72`/`0x0EF0`/`0x0F10`/`0x0F30`, `0x1600`/`0x1620`, `0xA501`/`0xA502`/`0xA506`/`0xA507`/`0xA50E`, `0x0641`–`0x0647` (NRC) |
+| Edit page "Read"              | one-shot  | `0x0E11`, `0x0E61`, ~80 calibration DIDs in `0x30xx` / `0x40xx`       |
+| Force-control (wrench) page   | ~1 Hz     | `31 01 F0 09`–`31 01 F0 11`, `0x0900`–`0x0902`, `0x0905`, `0x0960`–`0x0962`, `0x064E`/`0x0670`/`0x0671` (NRC) |
+| Flash (chip) page             | ~1 Hz     | `0xA506`, `0xA507` on top of baseline                                 |
 
 The session is kept open by continuous baseline polling; explicit `0x3E`
 TesterPresent is referenced in the iBMS binary's symbol table but not
@@ -659,10 +871,22 @@ observed on the wire during baseline polling.
 
 ## Writes
 
-Not yet observed on the wire. The iBMS UI exposes Sync / Import / Export /
-Read / Write buttons on the SOC calibration tab; **Write** is gated by
-SecAccess L1 unlock. Specific write services are TENTATIVE pending an
-observed write transaction.
+One write has been observed: on connect, iBMS v3.1.8 sets the BMS clock
+with WriteDataByIdentifier on the `0x2801` DID, after the SecAccess L1
+unlock:
+
+```
+2E 28 01 32 C5 4F 21   →   6E 28 01
+```
+
+The 4-byte value is the PC's local time as seconds since 2000-01-01
+(`0x32C54F21` = 2026-12-28 16:47:29). The BMS read 17:21:34 immediately
+before, i.e. it was running ~34 min fast from an earlier sync.
+
+No calibration write has been observed. The iBMS edit page exposes Sync /
+Import / Export / Read / Write buttons; **Write** is gated by SecAccess L1
+unlock. Specific write services there are TENTATIVE pending an observed
+transaction.
 
 The internal protobuf message types in `app/iBMSUpper.exe`
 (`MosForceControlMessage`, `WorkModeControlMessage`,
@@ -780,7 +1004,8 @@ was running.
 
 - File: `docs/iBMSUpper-setup-x86(v3.1.7).exe`
 - Type: Inno Setup installer (PE32, 36 MB), Company: UDAN
-- Product: iBMS PC Utility v3.1.6 (build 2020-03-14)
+- Product: iBMS PC Utility v3.1.6 (build 2020-03-14). The December 2026
+  capture / screenshot set was taken with v3.1.8.
 
 #### Application
 
@@ -838,11 +1063,11 @@ arbitration IDs.
 | 0x91  | List of supported commands      | —                |
 | 0x92  | Device info                     | composite — XLSX sheet exports releaseName (`0xA50F`), FWID, BurnID, PackSN, Current mode (`Calibrating`), Charging cycles, Up time |
 | 0x93  | System state (alt)              | `0x2800`         |
-| 0x94  | Charging (alt)                  | `0x0900`+`0x0901`+`0x0902` (`0x0900` byte 0 + `0x0901` CC sentinels CONFIRMED; rest of `0x0901` head TENTATIVE) |
+| 0x94  | Charging (alt)                  | TENTATIVE: `0x4000` (conn / output V, A / elapsed) + `0x0ED0`–`0x0ED2` (CC, CC2, CP) + `0x0EA0` (port temps) + `0x0960`/`0x0961` (elec lock). **Not** `0x0900`–`0x0902`, which is Hlss state |
 | 0x95  | (Dis)charged time               | `0x2801`         |
 | 0x96  | DTU info                        | —                |
 | 0x97  | Enable/disable data             | UNKNOWN          |
-| 0x98  | WiFi info                       | X700 subsystem (UNKNOWN DID) |
+| 0x98  | WiFi info                       | X700 subsystem (TENTATIVE: `0x0620`) |
 | 0x99  | Charging state / ChgState       | UNKNOWN          |
 | 0x9A  | Voltages (alt)                  | UNKNOWN          |
 | 0x9B  | Peak data (alt)                 | UNKNOWN          |
@@ -970,11 +1195,16 @@ boundaries was the primary technique for mapping DIDs to data — see
 
 | Top tab          | Right sub-nav                                                                                                                    | Driving DIDs              |
 |------------------|----------------------------------------------------------------------------------------------------------------------------------|---------------------------|
-| System overview  | —                                                                                                                                | Baseline DIDs only        |
-| Cell info        | —                                                                                                                                | Baseline + `0x0EAx` / `0x0EDx` / `0x2803-4` / `0x096x` |
-| Charge info      | —                                                                                                                                | Baseline + `0x09xx` cluster |
+| System overview  | —                                                                                                                                | Baseline + `0x4000` + `0x0620` |
+| Cell info        | —                                                                                                                                | Baseline + `0x4000`       |
+| Charge info      | —                                                                                                                                | Baseline + `0x4000` + `0x0EAx` / `0x0EDx` / `0x2803-4` / `0x096x` |
 | BMS              | Hlss state · HV detection · Hall state · Shunt state · Signal detection · On-board volt · On-board temp · BMU info · X700        | Baseline + `0x09xx`/`0x0E*xx`/`0x0F*xx`/`0x16xx`/`0xA50x`/`0x064x` (all polled in parallel) |
-| SOC              | Cap. config · SOC calib. config · HighSoc · LowSoc                                                                               | Baseline + one-shot `0x30xx` / `0x40xx` dump on "Read" |
+| SOC (edit page)  | SOC · Total volt. · Current · Cell volt. · Temp. (more tabs scroll off to the right), each with its own sub-nav                   | Baseline + one-shot `0x30xx` / `0x40xx` dump on "Read" |
+
+System overview itself adds `0x4000` and `0x0620`. Tab ↔ DID assignments
+were re-derived from a v3.1.8 capture in which the BMS RTC (`0x2801`)
+pins each screenshot to the trace within a second; the Cell info row rests
+on the polling window alone (no screenshot of that tab in the set).
 
 The SOC tab also exposes Sync / Import / Export / Read / Write buttons.
 
@@ -987,8 +1217,9 @@ serial: `<pack-serial>_<timestamp>.xlsx`.
 
 The UDAN message ID in the filename is the iBMS-internal record-type
 tag (see "Message-ID symbol table" above), *not* a CAN ID. CSV row
-timestamps come from the BMS RTC, which is not set — don't use these
-timestamps to correlate against trace data.
+timestamps come from the BMS RTC (`0x2801` bytes 0..3), which is only as
+good as the last iBMS connection that set it — it was ~34 min fast when
+checked. Read `0x2801` in the trace to get the offset before correlating.
 
 CSV file inventory observed:
 
@@ -996,7 +1227,7 @@ CSV file inventory observed:
 (Dis)charged energy 0x89.csv      — maps to DID 0x2810
 (Dis)charged time 0x95.csv        — maps to DID 0x2801
 Alarm state 0x87.csv              — maps to DID 0x4000 byte 0 (count); per-column severity bytes still UNMAPPED
-Charging 0x94.csv                 — maps to DID 0x0900+0x0901+0x0902 (head TENTATIVE, CC tail CONFIRMED)
+Charging 0x94.csv                 — TENTATIVE: DID 0x4000 + 0x0ED0-0x0ED2 + 0x0EA0 + 0x0960/0x0961 (not 0x0900-0x0902)
 Peak data 0x06.csv                — maps to DID cluster 0x2820/0x2828/0x2830/0x2838
 System state 0x93.csv             — maps to DID 0x2800
 Temperatures 0x09.csv             — maps to DID 0x0102
@@ -1034,7 +1265,8 @@ times. Procedure:
    CSV's column count + scale and to live-UI values; promote to
    CONFIRMED if both check out.
 
-CSV row *values* are not usable for correlation (BMS RTC is unset). CSV
+CSV row timestamps are only usable for correlation once the RTC offset is
+known — read `0x2801` bytes 0..3 from the same trace (see "Counters"). CSV
 *schema* (column names, widths, units) is the reliable cross-reference.
 
 ### Bootstrap RequestDownload (UNKNOWN purpose, CONFIRMED static)
@@ -1065,32 +1297,30 @@ TENTATIVE remaining hypotheses:
 Resolution now requires decompiling the iBMS Go binary to find what
 prepares this blob (the per-session-vs-static question is settled).
 
-### Late-session routine burst (UNKNOWN trigger)
+### Routine burst = force-control page (trigger CONFIRMED)
 
-~80 seconds into the navigation-tour capture, a parallel burst of
-RoutineControl calls appears alongside additional DID reads at ~1 Hz:
+The parallel burst of RoutineControl calls and extra DID reads at ~1 Hz is
+what the iBMS **force-control (wrench) page** polls for as long as it is
+open — it starts and stops within a second of that page's screenshots
+(Elec. lock / Hlss force control, System config simulation):
 
-| Request                                  | Response (B) |
-|------------------------------------------|--------------|
-| `31 01 F0 09`–`31 01 F0 11` (6 RIDs)     | 3–4 each     |
-| `22 09 05`, `22 09 62`                   | 10 / 4       |
-| `22 06 4E`, `22 06 70`, `22 06 71`       | 3 each       |
+| Request                                  | Response                          |
+|------------------------------------------|-----------------------------------|
+| `31 01 F0 09`                            | `71 01 F0 09` (positive, no data) |
+| `31 01 F0 0D`–`31 01 F0 11` (5 RIDs)     | `7F 31 31` (rejected)             |
+| `22 09 05`, `22 09 62`                   | 7 zero bytes / `00`               |
+| `22 06 4E`, `22 06 70`, `22 06 71`       | `7F 22 31` (rejected)             |
 
-Not visible in any captured screenshot. TENTATIVE: triggered by a Sync /
-Write button or one of the SOC tab inner sub-tabs (Total volt / Current /
-Cell volt / Temp) that wasn't screenshotted.
+What routine `0xF009` does is UNKNOWN. Note it is a *start routine* call
+(`31 01`) issued once a second, not a results query.
 
 ### Open questions / TODO
 
-- **`0x94 Charging` cluster — closed as decoded to the extent the iBMS
-  itself decodes it.** All four CONFIRMED bits (`0x0900` byte 0 =
-  "AC Chg"; `0x0901` bytes 10..13 = CC/CC2 Resistance sentinels;
-  `0x0902` all-zero) hold on L1 and L2 across the full L1 10→100 % and
-  L2 240 V charge captures. The dynamic u16s at `0x0901` bytes
-  0..1 BE / 4..5 BE don't map to any field the iBMS surfaces from this
-  cluster — they're treated as opaque BMS-internal ADC counts. Further
-  decode would require analyzing the BMS firmware, a separate research
-  line.
+- **`0x94 Charging` record.** The `0x0900`–`0x0902` cluster turned out to
+  be Hlss (contactor) state, so the source of the `Charging 0x94` columns
+  is open again. Candidates: `0x4000` for conn / output V, A / elapsed,
+  the Charge info tab DIDs for CC / CP / port temps / elec lock. Needs a
+  charging capture with the Charge info tab open.
 - **`0x4000` interpretation — UDAN `0x87` mapping is incorrect or partial.**
   The above capture shows `0x4000` is dominated by charger telemetry
   (bytes 5..8 mirror FF50 `data[0..3]`, byte 10 is a 1-Hz tick, bytes
@@ -1102,23 +1332,23 @@ Cell volt / Temp) that wasn't screenshotted.
   newer XLSX export *does* contain rich alarm history (2,942 rows
   with `Alarm number > 0` across 8 categories: LowSoc Lvl 3, ChgOV,
   ChgPackOV, DchgTdiff, DchgOV, DchgPackOV, ChargerComm, ChgTdiff),
-  but iBMS RTC drift blocks
+  but the unknown RTC offset of those rows blocks
   timestamp-based alignment to a wire trace. Resolving the byte
   order requires a *time-aligned* dual capture where a fault
   transitions live on both the diagnostic-port frame and either
   broadcast `F108F3` or the iBMS UI.
 - **Bootstrap RequestDownload payload.** Confirmed static across sessions
   (see above); remaining open question is what the blob *is*.
-- **Late-session routine burst trigger.** See above.
-- **Remaining tentative payload fields:** `0x2810` bytes 2..3 (vendor
-  `Charging cycles` = 0 contradicts cycle-count interpretation);
-  `0x0EA0`/`0x0EA1` (balancing — no balancing seen); `0x0ED0`–`0x0ED7`
-  (open-wire / short flags); `0x09xx` BMS-tab block (Hlss / HV / Hall).
-  Most prior `0x2800`/`0x2810` byte-level tentative items are now
-  CONFIRMED (charge counter × 1 Ah/LSB; spread mirror; avg cell V/T).
-  The byte-10 / byte-9 state code, once read as 50/51/52 =
-  discharge/idle/charge, is back to UNKNOWN — see the `0x2800` byte 10
-  note above.
+- **Routine `0xF009`.** Trigger is known (force-control page); function is not.
+- **Sys. para vs Cal. para.** Which of each even / odd `0x30xx` pair is which.
+- **Remaining tentative payload fields:** which of `0x4000` bytes 0..4 is
+  which state field; `0x0902` current scale (still all zero during a 39 A
+  charge); the all-`FF` Charge info blocks
+  (`0x0EA0`/`0x0EA1`, `0x2803`/`0x2804`); Hall column order in `0x0E70`;
+  `0x2810` bytes 2..3; `0x0620` DTU layout; the Signal-detection DIDs.
+  The byte-10 / byte-9 state code in `0x2800`/`0x2810`, once read as
+  50/51/52 = discharge/idle/charge, is still UNKNOWN — see the `0x2800`
+  byte 10 note above.
 - **Unmapped UDAN tags** from the iBMSUpper symbol table:
   - `0x0A` Heat and Pole Temperatures, `0x0B` Heat Pole MOS Temperatures —
     likely **features absent** on the Solectrac pack (no heat-pole MOS
@@ -1130,8 +1360,7 @@ Cell volt / Temp) that wasn't screenshotted.
     likely **alt names** for already-mapped data (`0x89` → `0x2810`,
     `0x08` → `0x0101`, `0x06` → `0x2820`/`0x2828`/`0x2830`/`0x2838`).
   - `0x97` Enable/disable data — UNKNOWN.
-  - `0x99` Charging state / ChgState — UNKNOWN; possibly fed by the
-    `0x09xx` cluster currently labeled TENTATIVE Charging.
+  - `0x99` Charging state / ChgState — UNKNOWN; possibly `0x4000`.
 
   Net: most are probably duplicate names or absent features. Indirect
   support: the BMS's own historical XLSX export contains exactly 10

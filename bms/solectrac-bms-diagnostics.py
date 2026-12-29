@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """Web dashboard for the Solectrac UDAN BMS diagnostic CAN port.
 
-A background thread polls the UDS DIDs documented in BMS.md over
+A background thread polls the UDS DIDs documented in bms/README.md over
 0x740 (request) / 0x748 (response). The HTTP server on localhost serves a
 single-page dashboard that re-renders the snapshot at ~1 Hz, organised into
-five sections matching the iBMS UI tabs:
+sections that roughly follow the iBMS UI tabs:
 
   Overview    identity + pack state + per-cell voltages + temps + extremes + alarms
-  Charging    0x0900 / 0x0901 / 0x0902 (charger connection enum, paired
-              opaque u16s, CC/CC2 Resistance sentinels — vendor-anchored
-              against the iBMS `Charging 0x94` 17-col XLSX export)
+  Limits      0x30xx alarm-threshold tables against the live value each guards
+  Contactors  0x0900 / 0x0901 / 0x0902 Hlss state, feedback voltage, feedback
+              current (HSS1..HSS4 + LSS1)
   BMU         0x1600 BMU rails, 0x1620 on-board temps, 0x0E00 HV detection,
-              0x0E40 Hall/Shunt current
-  CellHealth  0x0EA0/0x0EA1 balancing, 0x0ED0-0x0ED7 open-wire / short flags,
-              0x2803 / 0x2804 cell extremum index
-  Identity    0xA503 / 0xA505 / 0xA50D identity blocks + 0x0100 Batt config
+              0x0E40 shunt state, 0x0E70 / 0x0E71 Hall state
+  ChargePort  0x0EA0/0x0EA1 charge-port temps / volts, 0x0ED0-0x0ED2 CC / CC2 /
+              CP, 0x2803 / 0x2804 charge capacity blocks
+  Identity    0xA50x identity strings + 0x0100 Batt config
 
 The default UDS session is read-only — no SecAccess unlock is required for
 any of the DIDs this tool reads.
@@ -44,6 +44,7 @@ import time
 import webbrowser
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
@@ -219,6 +220,10 @@ class UdsError(Exception):
     pass
 
 
+class UdsNrc(UdsError):
+    """The BMS answered with a negative response: asking again won't help."""
+
+
 NRC_NAMES = {
     0x10: "GeneralReject",
     0x11: "ServiceNotSupported",
@@ -235,19 +240,21 @@ NRC_NAMES = {
 
 
 def read_did(tp: IsoTp, did: int) -> bytes:
-    tp.send(bytes([0x22, (did >> 8) & 0xFF, did & 0xFF]))
-    payload = tp.recv()
-    if len(payload) >= 3 and payload[0] == 0x7F and payload[1] == 0x22:
-        nrc = payload[2]
-        raise UdsError(f"NRC 0x{nrc:02X} {NRC_NAMES.get(nrc, '?')} on DID 0x{did:04X}")
-    if (
-        len(payload) < 3
-        or payload[0] != 0x62
-        or payload[1] != (did >> 8) & 0xFF
-        or payload[2] != did & 0xFF
-    ):
-        raise UdsError(f"malformed response for DID 0x{did:04X}: {payload.hex()}")
-    return payload[3:]
+    req = bytes([0x22, (did >> 8) & 0xFF, did & 0xFF])
+    tp.send(req)
+    deadline = time.monotonic() + RESPONSE_TIMEOUT
+    while True:
+        payload = tp.recv()
+        if len(payload) >= 3 and payload[0] == 0x7F and payload[1] == 0x22:
+            nrc = payload[2]
+            raise UdsNrc(f"NRC 0x{nrc:02X} {NRC_NAMES.get(nrc, '?')} on DID 0x{did:04X}")
+        if payload[:1] == b"\x62" and payload[1:3] == req[1:3]:
+            return payload[3:]
+        # A positive reply to some other DID is the late answer to a request
+        # that already timed out: skip it and keep waiting for ours, or every
+        # later read would be off by one.
+        if payload[:1] != b"\x62" or len(payload) < 3 or time.monotonic() >= deadline:
+            raise UdsError(f"malformed response for DID 0x{did:04X}: {payload.hex()}")
 
 
 # ---------------------------------------------------------------------------
@@ -282,7 +289,15 @@ class LiveTransport:
                 pass
 
     def read_did(self, did: int) -> bytes:
-        return read_did(self.tp, did)
+        try:
+            return read_did(self.tp, did)
+        except (can.CanError, OSError) as e:
+            # Adapter / socket trouble is a failed read, not a reason to stop
+            # polling: a full TX buffer or a brief network drop passes.
+            raise IsoTpError(f"bus error: {e}") from e
+        except IsoTpError:
+            self.drain()    # drop the tail of a late or broken reply
+            raise
 
     def describe(self) -> str:
         return self._desc
@@ -407,7 +422,7 @@ class ReplayTransport:
 
 
 # ---------------------------------------------------------------------------
-# Decoders for the DIDs we care about (see BMS.md).
+# Decoders for the DIDs we care about (see bms/README.md).
 # ---------------------------------------------------------------------------
 
 
@@ -417,6 +432,8 @@ class BmsState:
     fw_version: Optional[str] = None
     hw_string: Optional[str] = None
     discovery: Optional[int] = None
+    # Alarm-threshold tables, raw by DID (one-shot) — see LIMITS
+    limit_raw: dict = field(default_factory=dict)
     # --probe raw hex by DID (one-shot)
     probe: dict = field(default_factory=dict)
     # Pack topology, static (one-shot)
@@ -434,7 +451,9 @@ class BmsState:
     flow: Optional[str] = None              # charging / discharging / idle, from pack_a sign
 
     # Counters
-    lifetime_counter: Optional[int] = None
+    rtc_s: Optional[int] = None             # 0x2801 bytes 0..3 — BMS RTC, s since 2000-01-01
+    rtc_offset_s: Optional[int] = None      # BMS RTC − host local clock (live only)
+    replay: bool = False                    # set at startup; a replayed RTC has no offset to "now"
     session_uptime_s: Optional[int] = None
     charge_time_s: Optional[int] = None
     discharge_time_s: Optional[int] = None
@@ -442,9 +461,8 @@ class BmsState:
 
     # Energy (DID 0x2810)
     cell_count: Optional[int] = None
-    cycles_raw: Optional[int] = None        # 0x2810 bytes 2..3 BE (= 7); vendor
-                                            # "Charging cycles" = 0 contradicts a
-                                            # cycle-count reading — meaning UNKNOWN
+    ntc_count: Optional[int] = None         # 0x2810 bytes 2..3 BE (= 7) — TENTATIVE
+    cycle_count: Optional[int] = None       # 0x2810 bytes 10..11 BE — iBMS "Cycle Count"
     avg_cell_mv: Optional[int] = None       # 0x2810 bytes 4..5 BE
     avg_cell_temp_c: Optional[int] = None   # 0x2810 byte 6, °C = raw − 50
     charge_ah: Optional[float] = None       # lifetime accumulator, ×1 Ah/LSB
@@ -472,32 +490,34 @@ class BmsState:
     max_temps: list = field(default_factory=list)
     min_temps: list = field(default_factory=list)
 
-    # Active-session status (DID 0x4000). Byte 0 = alarm count
-    # (CONFIRMED against iBMS XLSX `Alarm state 0x87` -> `Alarm number`
-    # column at Δ ≤ 1 s); bytes 5..8 mirror FF50E5 data[0..3] (charger
-    # telemetry). The 0x4000 DID does NOT carry a per-alarm-category
-    # bitmap — that lives in F108F3 on the broadcast bus.
+    # Active-session status (DID 0x4000), layout in bms/README.md: bytes
+    # 0..4 charge status flags (byte 0 is NOT an alarm count), bytes 5..8
+    # mirror FF50E5 data[0..3] (charger output V / A, BE u16 × 0.1), bytes
+    # 9..12 charging elapsed / remaining seconds. The 0x4000 DID does NOT
+    # carry a per-alarm-category bitmap — that lives in F108F3 on the
+    # broadcast bus.
     alarms_raw: bytes = b""
 
-    # Charging cluster (0x0900 / 0x0901 / 0x0902) — vendor-anchored
-    # against the 17-column iBMS `Charging 0x94` XLSX export.
-    charging_flags: bytes = b""    # 7B: byte 0 = "AC Chg" enum; rest categorical
-    charging_meas: bytes = b""     # 14B: dynamic u16 head (opaque, wire-only),
-                                   # then heartbeat bytes, then trailing
-                                   # `FF FF FF FF` = CC/CC2 Resistance "Invalid"
-    charging_state: bytes = b""    # 14B: all-zero on this pack (CP freq/duty
-                                   # + 3× port-temp slots — all "Invalid" in
-                                   # the XLSX export)
+    # Hlss (high/low-side switch = contactor) cluster, BMS tab. Seven slots
+    # each; the iBMS UI shows HSS1..HSS4 + LSS1.
+    hlss_state: bytes = b""        # 0x0900 — 7 × u8, 1 = Close, 0 = Open
+    hlss_feedback: bytes = b""     # 0x0901 — 7 × BE u16 feedback mV (FFFF = absent)
+    hlss_current: bytes = b""      # 0x0902 — 7 × BE u16 feedback current
+    # Open/close transitions seen since startup, newest last
+    hlss_events: deque = field(default_factory=lambda: deque(maxlen=50))
 
     # BMU on-board rails (BMS tab)
     bmu_power: bytes = b""         # 0x1600 — BMU power-supply rail (~12.75 V)
     bmu_rail_v: Optional[float] = None   # decoded bytes 0..1 BE × 0.001 V/bit
-    bmu_temps: bytes = b""         # 0x1620 — on-board NTC temps
-    bmu_temps_c: list = field(default_factory=list)  # decoded; None where absent
-    hv_detect: bytes = b""         # 0x0E00 — pack-V × 10 twice + state
-    hv_detect_pack_v: Optional[float] = None   # bytes 0..1 BE × 0.1 V/bit
-    shunt_state: bytes = b""       # 0x0E40 — Hall / Shunt current
-    hall_current_a: Optional[float] = None     # bytes 0..1 BE i16 ÷ 10 A/bit
+    bmu_temps: bytes = b""         # 0x1620 — on-board temps (RTC / HV ADC / shunt ADC)
+    bmu_temps_c: list = field(default_factory=list)  # [{name, c}]; c None = not fitted
+    hv_detect: bytes = b""         # 0x0E00 — B+, HV1..HV5 × 10
+    hv_v: list = field(default_factory=list)   # [B+, HV1..HV5] V; None = Invalid
+    shunt_state: bytes = b""       # 0x0E40 — shunt current + zero calibration
+    shunt_current_a: Optional[float] = None    # bytes 0..1 BE i16 ÷ 10 (before zero calib)
+    shunt_zero_calib_a: Optional[float] = None  # bytes 3..4 BE i16 ÷ 10
+    shunt_zero_range_a: Optional[float] = None  # bytes 5..6 BE u16 ÷ 10
+    hall: dict = field(default_factory=dict)   # 0x0E70 / 0x0E71 → Hall1 / Hall2
 
     # Wake-source (0x0F50 byte 0) — 5-bit bitmask. Anchored against the
     # iBMS XLSX `System state 0x93` → `Wake-up signal` column which renders
@@ -517,17 +537,16 @@ class BmsState:
     wake_block_f10: bytes = b""         # 0x0F10 — 3 bytes (00 01 00 observed)
     wake_block_f30: bytes = b""         # 0x0F30 — 4 bytes (toggles 00 0B 00 00 ↔ 00 00 00 00)
 
-    # Cell health (Cell info tab)
-    balance_a: bytes = b""         # 0x0EA0 — balancing
-    balance_b: bytes = b""         # 0x0EA1 — balancing
-    open_wire: dict = field(default_factory=dict)   # 0x0ED0/1/2/5 (only 4 of 8 respond on this pack)
+    # Charge port (Charge info tab)
+    port_temps: bytes = b""        # 0x0EA0 — SCH_T1..3, FCH_T1..2 temps (FF = Invalid)
+    port_volts: bytes = b""        # 0x0EA1 — the matching 5 × BE u16 volts
+    open_wire: dict = field(default_factory=dict)   # 0x0ED0 CC, 0x0ED1 CC2, 0x0ED2 CP, 0x0ED5 unknown
     cell_extremum: bytes = b""     # 0x2803
     cell_index: bytes = b""        # 0x2804
 
     # Extended identity (Identity tab)
-    ident_503: bytes = b""
-    ident_505: bytes = b""
-    ident_50d: bytes = b""
+    ident_503: bytes = b""         # 0xA503 — "U6/iU6", meaning UNKNOWN
+    ident: dict = field(default_factory=dict)   # name → string, see IDENT_DIDS
     batt_config: bytes = b""       # 0x0100 — Batt config thresholds
 
     # Comms stats
@@ -535,6 +554,7 @@ class BmsState:
     polls_err: int = 0
     last_error: str = ""
     last_update_s: float = 0.0
+    poll_period_s: float = 1.0     # set at startup; the dashboard's staleness yardstick
     poll_durations_ms: deque = field(default_factory=lambda: deque(maxlen=10))
 
     # Transport label, set once at startup (used by the /state endpoint).
@@ -552,8 +572,7 @@ class BmsState:
                 "cell_index_map": list(self.cell_index_map),
                 "probe_channel_map": list(self.probe_channel_map),
                 "ident_503": self.ident_503.hex(),
-                "ident_505": self.ident_505.hex(),
-                "ident_50d": self.ident_50d.hex(),
+                **self.ident,
                 "batt_config": self.batt_config.hex(),
             },
             "pack": {
@@ -568,12 +587,16 @@ class BmsState:
                 "state_code": self.state_code,
                 "flow": self.flow,
                 "cell_count": self.cell_count,
-                "cycles_raw": self.cycles_raw,
+                "ntc_count": self.ntc_count,
+                "cycle_count": self.cycle_count,
                 "charge_ah": self.charge_ah,
                 "discharge_ah": self.discharge_ah,
                 "charge_ah_session": _delta(self.charge_ah, self.charge_ah_base, 1),
                 "discharge_ah_session": _delta(self.discharge_ah, self.discharge_ah_base, 1),
-                "lifetime_counter": self.lifetime_counter,
+                "remaining_ah": remaining_ah(self),
+                "rtc_s": self.rtc_s,
+                "rtc": rtc_iso(self.rtc_s),
+                "rtc_offset_s": self.rtc_offset_s,
                 "session_uptime_s": self.session_uptime_s,
                 "charge_time_s": self.charge_time_s,
                 "discharge_time_s": self.discharge_time_s,
@@ -590,33 +613,34 @@ class BmsState:
                 "min_temps": [list(t) for t in self.min_temps],
             },
             "alarms_raw": self.alarms_raw.hex(),
-            "charging": {
-                "flags": self.charging_flags.hex(),
-                "meas": self.charging_meas.hex(),
-                "state": self.charging_state.hex(),
-            },
+            "hlss": hlss_rows(self.hlss_state, self.hlss_feedback, self.hlss_current),
+            "hlss_events": list(self.hlss_events),
             "bmu": {
                 "power": self.bmu_power.hex(),
                 "rail_v": self.bmu_rail_v,
                 "temps": self.bmu_temps.hex(),
                 "temps_c": list(self.bmu_temps_c),
                 "hv_detect": self.hv_detect.hex(),
-                "hv_detect_pack_v": self.hv_detect_pack_v,
+                "hv_v": list(self.hv_v),
                 "shunt_state": self.shunt_state.hex(),
-                "hall_current_a": self.hall_current_a,
+                "shunt_current_a": self.shunt_current_a,
+                "shunt_zero_calib_a": self.shunt_zero_calib_a,
+                "shunt_zero_range_a": self.shunt_zero_range_a,
+                "hall": dict(self.hall),
                 "wake_source": self.wake_source,
                 "wake_source_labels": list(self.wake_source_labels),
                 "wake_block_f60": self.wake_block_f60.hex(),
                 "wake_block_f10": self.wake_block_f10.hex(),
                 "wake_block_f30": self.wake_block_f30.hex(),
             },
-            "cell_health": {
-                "balance_a": self.balance_a.hex(),
-                "balance_b": self.balance_b.hex(),
+            "charge_port": {
+                "port_temps": self.port_temps.hex(),
+                "port_volts": self.port_volts.hex(),
                 "open_wire": {f"0x{did:04X}": data.hex() for did, data in self.open_wire.items()},
                 "cell_extremum": self.cell_extremum.hex(),
                 "cell_index": self.cell_index.hex(),
             },
+            "limits": limit_rows(self),
             "probe": dict(self.probe),
             "comms": {
                 "transport": self.transport_desc,
@@ -625,6 +649,7 @@ class BmsState:
                 "last_error": self.last_error,
                 "avg_poll_ms": avg_ms,
                 "age_s": age_s,
+                "period_s": self.poll_period_s,
             },
         }
 
@@ -639,6 +664,164 @@ def _be_i16(data: bytes, off: int) -> int:
 
 def _be_u32(data: bytes, off: int) -> int:
     return int.from_bytes(data[off:off + 4], "big")
+
+
+def _u16_valid(data: bytes, off: int):
+    """BE u16, or None for the 0xFFFF sentinel the iBMS UI renders as "Invalid"."""
+    v = _be_u16(data, off)
+    return None if v == 0xFFFF else v
+
+
+RTC_EPOCH = datetime(2000, 1, 1)
+
+
+def rtc_iso(rtc_s):
+    """0x2801 bytes 0..3: BMS RTC as seconds since 2000-01-01, in whatever
+    local time the last iBMS session wrote (it sets the clock from the PC on
+    connect with `2E 28 01 <u32>`)."""
+    return None if rtc_s is None else (RTC_EPOCH + timedelta(seconds=rtc_s)).isoformat(sep=" ")
+
+
+# 0x0900 / 0x0901 / 0x0902 slot order. Slots 0..3 match the iBMS BMS-tab
+# "Hlss state" rows HSS1..HSS4 exactly (state + feedback voltage); slot 4 as
+# LSS1 follows the UI row order (TENTATIVE — it has only been seen Open / 0 V).
+# Slots 5..6 report feedback 0xFFFF (not fitted) and the UI has no row for them.
+HLSS_NAMES = ("HSS1 (Main+)", "HSS2", "HSS3", "HSS4", "LSS1", "slot 5", "slot 6")
+
+
+def hlss_rows(state: bytes, feedback: bytes, current: bytes) -> list:
+    """One row per fitted Hlss slot: closed flag, feedback V, feedback current
+    raw (the UI shows it as x.xxx A; only 0 has been observed, so the mA scale
+    is TENTATIVE and the raw u16 is passed through)."""
+    rows = []
+    for i, name in enumerate(HLSS_NAMES):
+        mv = _u16_valid(feedback, i * 2) if len(feedback) >= i * 2 + 2 else None
+        if i >= len(state) or (mv is None and len(feedback) >= i * 2 + 2):
+            continue
+        rows.append({
+            "name": name,
+            "closed": bool(state[i]),
+            "feedback_v": None if mv is None else mv / 1000.0,
+            "feedback_raw": _be_u16(current, i * 2) if len(current) >= i * 2 + 2 else None,
+        })
+    return rows
+
+
+# --- Protection limits (alarm-threshold tables, bms/README.md) --------------
+#
+# Each 32-byte table is four alarm levels × four BE u16: threshold, recovery
+# threshold, delay × 0.01 s, recovery delay × 0.01 s. Only the even DID of
+# each Sys. para / Cal. para pair is read; the two are identical on the one
+# pack examined.
+
+# kind → (unit, decimals, raw → value, extra "unset" raw besides 0xFFFF)
+LIMIT_KINDS = {
+    "pack_v": ("V", 1, lambda r: r / 10.0, None),
+    "amp":    ("A", 1, lambda r: r / 10.0, 0x8000),
+    "cell_v": ("V", 3, lambda r: r / 1000.0, None),
+    "temp":   ("°C", 0, lambda r: r - 50, 0x00FF),
+    "soc":    ("%", 1, lambda r: r / 10.0, None),
+}
+
+
+def _cells_v(st, fn):
+    mv = [v for v in st.cell_mv if v is not None]
+    return fn(mv) / 1000.0 if mv else None
+
+
+def _temps(st, fn):
+    t = [v for v in st.temp_c if v is not None]
+    return fn(t) if t else None
+
+
+def _amps(st, sign):
+    return None if st.pack_a is None else max(sign * st.pack_a, 0.0)
+
+
+# (fault name, kind, trips when live is over the threshold?, live getter,
+#  [(DID, variant label)], variant order known?). Variants whose tables are
+#  identical are shown as one row; where they differ and the order is not
+#  known the label gets a "?" (see the README's "pair order TENT" rows).
+LIMITS = [
+    ("PackOV", "pack_v", True, lambda st: st.pack_v, [(0x3030, "Chg"), (0x3032, "Dchg")], False),
+    ("PackUV", "pack_v", False, lambda st: st.pack_v, [(0x3040, "Chg"), (0x3042, "Dchg")], False),
+    ("charge OC", "amp", True, lambda st: _amps(st, +1),
+     [(0x3050, "AcChg"), (0x3052, "DcChg"), (0x3054, "Feedback")], False),
+    ("DchgContOC", "amp", True, lambda st: _amps(st, -1), [(0x3056, "")], True),
+    ("cell OV", "cell_v", True, lambda st: _cells_v(st, max), [(0x3080, "Chg"), (0x3082, "Dchg")], False),
+    ("cell UV", "cell_v", False, lambda st: _cells_v(st, min), [(0x3090, "Chg"), (0x3092, "Dchg")], False),
+    ("cell Vdiff", "cell_v", True, lambda st: _cells_v(st, lambda c: max(c) - min(c)),
+     [(0x30A0, "Chg"), (0x30A2, "Dchg")], False),
+    ("OT", "temp", True, lambda st: _temps(st, max), [(0x30B0, "Chg"), (0x30B2, "Dchg")], True),
+    ("UT", "temp", False, lambda st: _temps(st, min), [(0x30C0, "Chg"), (0x30C2, "Dchg")], True),
+    ("Tdiff", "temp", True, lambda st: _temps(st, lambda t: max(t) - min(t)),
+     [(0x30D0, "Chg"), (0x30D2, "Dchg")], False),
+    ("HighSoc", "soc", True, lambda st: st.soc_pct, [(0x30E3, "")], True),
+    ("LowSoc", "soc", False, lambda st: st.soc_pct, [(0x30E5, "")], True),
+]
+LIMIT_DIDS = [did for *_, dids, _known in LIMITS for did, _ in dids]
+
+
+def decode_limit_table(data: bytes, kind: str) -> list:
+    """Four levels → [{thr, rec, delay_s, rec_delay_s} or None if unset]."""
+    _unit, _dec, conv, unset = LIMIT_KINDS[kind]
+    levels = []
+    for off in range(0, 32, 8):
+        thr = _be_u16(data, off)
+        if len(data) < off + 8 or thr in (0xFFFF, unset):
+            levels.append(None)
+            continue
+        # Tdiff tables carry the −50 offset too (raw 59 = 9 °C on screen).
+        levels.append({"thr": conv(thr), "rec": conv(_be_u16(data, off + 2)),
+                       "delay_s": _be_u16(data, off + 4) / 100.0,
+                       "rec_delay_s": _be_u16(data, off + 6) / 100.0})
+    return levels
+
+
+def limit_rows(st) -> list:
+    """One row per distinct threshold table, with the live value it guards,
+    the margin to LVL 1 (positive = inside the limit) and the highest level
+    currently crossed (0 = none)."""
+    rows = []
+    for name, kind, over, live_fn, dids, order_known in LIMITS:
+        unit, decimals, _conv, _unset = LIMIT_KINDS[kind]
+        groups = []     # [(levels, [labels])], identical tables merged
+        for did, label in dids:
+            raw = st.limit_raw.get(did)
+            if raw is None:
+                continue
+            levels = decode_limit_table(raw, kind)
+            for g_levels, labels in groups:
+                if g_levels == levels:
+                    labels.append(label)
+                    break
+            else:
+                groups.append((levels, [label]))
+        live = live_fn(st)
+        for levels, labels in groups:
+            if not any(levels):
+                continue
+            prefix = "/".join(l for l in labels if l)
+            if len(groups) > 1 and not order_known:
+                prefix += "?"
+            hit, margin = 0, None
+            if live is not None:
+                for n, lv in enumerate(levels, 1):
+                    if lv and (live >= lv["thr"] if over else live <= lv["thr"]):
+                        hit = n
+                first = next(lv for lv in levels if lv)
+                margin = round((first["thr"] - live) if over else (live - first["thr"]), 3)
+            rows.append({"name": f"{prefix} {name}".strip(), "unit": unit, "decimals": decimals,
+                         "over": over, "live": live, "levels": levels,
+                         "margin": margin, "hit": hit})
+    return rows
+
+
+def remaining_ah(st):
+    """Rated capacity (0x0100 bytes 1..2, × 0.1 Ah) × SOC — derived, not read."""
+    if st.soc_pct is None or len(st.batt_config) < 3:
+        return None
+    return round(_be_u16(st.batt_config, 1) / 10.0 * st.soc_pct / 100.0, 1)
 
 
 def _delta(current, base, ndigits):
@@ -684,12 +867,12 @@ def decode_pack_state(data: bytes, st: BmsState):
     #   4..5  BE u16  HV1 pack voltage × 10 (V)
     #   6..7  BE i16  signed pack current × 10 (A) — positive = charging,
     #                 negative = discharging (opposite of F100F3 J1939)
-    #   8     u8      0x00 padding
-    #   9     u8      cell-mV spread (max − min); r ≈ 0.83 vs 0x2820/0x2828
+    #   8..9  BE u16  cell-mV spread (max − min) — iBMS "Cell volt. delta";
+    #                 only the low byte has ever been non-zero
     #   10    u8      Raw state code, meaning UNKNOWN (50–54 observed; does not
     #                 map to charge/discharge — see current_flow() note above).
     #                 Mirrored 99.9 % by 0x2810 byte 9.
-    #   11    u8      0x06 constant (struct version tag)
+    #   11    u8      0x06 constant — UNKNOWN
     if len(data) < 12:
         return
     st.soc_pct = _be_u16(data, 0) / 10.0
@@ -705,7 +888,10 @@ def decode_pack_state(data: bytes, st: BmsState):
 def decode_times(data: bytes, st: BmsState):
     if len(data) < 16:
         return
-    st.lifetime_counter = _be_u32(data, 0)
+    st.rtc_s = _be_u32(data, 0)
+    if not st.replay:
+        # Both sides are naive local time: iBMS writes the PC's local clock.
+        st.rtc_offset_s = st.rtc_s - round((datetime.now() - RTC_EPOCH).total_seconds())
     st.session_uptime_s = _be_u32(data, 4)
     st.charge_time_s = _be_u32(data, 8)
     st.discharge_time_s = _be_u32(data, 12)
@@ -719,21 +905,22 @@ def decode_times(data: bytes, st: BmsState):
 def decode_energy(data: bytes, st: BmsState):
     # 0x2810 — 20 data bytes:
     #   0..1   BE u16  cell count (= 20)
-    #   2..3   BE u16  UNKNOWN (= 7; vendor "Charging cycles" = 0 contradicts a
-    #                   cycle-count reading)
+    #   2..3   BE u16  NTC count (= 7) — TENTATIVE; sits next to the cell
+    #                   count and equals 0x0203 / 0x0100 bytes 15..16
     #   4..5   BE u16  average cell voltage (mV)  — r ≈ 1.0 vs mean(0x0101)
     #   6      u8      average cell temperature (°C = raw − 50)
     #   7      u8      0x00 padding
     #   8      u8      cell-mV spread (mirrors 0x2800 byte 9)
     #   9      u8      pack-current state code (mirrors 0x2800 byte 10)
-    #   10     u8      0x00 padding
-    #   11     u8      0x1E constant (struct version tag)
+    #   10..11 BE u16  cycle count — matches the iBMS System overview
+    #                   "Cycle Count" (34 = 0x0022; read 0x1E = 30 in mid-2026)
     #   12..15 BE u32  accumulated charge Ah (lifetime; 1 LSB ≈ 1 Ah)
     #   16..19 BE u32  accumulated discharge Ah (same scale convention)
     if len(data) < 20:
         return
     st.cell_count = _be_u16(data, 0)
-    st.cycles_raw = _be_u16(data, 2)
+    st.ntc_count = _be_u16(data, 2)
+    st.cycle_count = _be_u16(data, 10)
     st.avg_cell_mv = _be_u16(data, 4)
     st.avg_cell_temp_c = data[6] - 50
     if st.cell_spread_mv is None:
@@ -747,47 +934,66 @@ def decode_energy(data: bytes, st: BmsState):
 
 
 def decode_cells(data: bytes, st: BmsState):
+    # 0xFFFF / 0xFF are taken as "no reading" (None), the sentinel the other
+    # DIDs and the history export use; neither is a possible cell or NTC value.
     n = len(data) // 2
-    st.cell_mv = [_be_u16(data, i * 2) for i in range(n)]
+    st.cell_mv = [_u16_valid(data, i * 2) for i in range(n)]
 
 
 def decode_temps(data: bytes, st: BmsState):
     # UDS DIDs use a +50 offset (UDAN-internal), not the SAE J1939 +40.
     # Confirmed by disassembling main.U600TemperatureType.MarshalJSON in
     # the iBMS PC Utility: `add eax, 0xffffffce` (= −50).
-    st.temp_c = [b - 50 for b in data]
+    st.temp_c = [None if b == 0xFF else b - 50 for b in data]
+
+
+def decode_hlss_state(data: bytes, st: BmsState):
+    # 0x0900. Log every slot that changed since the previous poll (the first
+    # poll only sets the baseline). `ts` is host wall-clock time.
+    old = st.hlss_state
+    st.hlss_state = data
+    if not old:
+        return
+    for i, (was, now) in enumerate(zip(old, data)):
+        if bool(was) != bool(now):
+            st.hlss_events.append({
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "name": HLSS_NAMES[i] if i < len(HLSS_NAMES) else f"slot {i}",
+                "closed": bool(now),
+                "pack_a": st.pack_a,
+            })
 
 
 def decode_hv_detect(data: bytes, st: BmsState):
-    # 0x0E00 — 12 bytes. Bytes 0..1 BE = HV1 pack voltage × 10; bytes 2..3
-    # repeat the same value. Cross-validated against F100F3 data[1] within
-    # 0.1 V in dual-bus captures.
+    # 0x0E00 — 12 bytes = 6 × BE u16 × 0.1 V: B+, HV1 (Main+), HV2, HV3, HV4,
+    # HV5. 0xFFFF = "Invalid" (HV4 / HV5 on this pack). Matches the iBMS
+    # BMS-tab "HV detection" row value-for-value.
     st.hv_detect = data
-    if len(data) >= 2:
-        st.hv_detect_pack_v = _be_u16(data, 0) / 10.0
+    st.hv_v = [None if (v := _u16_valid(data, i)) is None else v / 10.0
+               for i in range(0, len(data) - 1, 2)]
 
 
 def decode_bmu_power(data: bytes, st: BmsState):
     # 0x1600 — 22 bytes. Bytes 0..1 BE = BMU power-supply rail × 1000.
-    # Remaining bytes are 0x00 on this pack (unused rails).
+    # The other 10 u16 slots (MCU / peripheral / insulation 5 V / Hall 5 V /
+    # HV ADC2 / PSU 5 V in the iBMS "On-board volt." table) read 0 on this pack.
     st.bmu_power = data
     if len(data) >= 2:
         st.bmu_rail_v = _be_u16(data, 0) / 1000.0
 
 
+# 0x1620 byte → iBMS "On-board temp." column. Bytes 4 and 6 have no column.
+BMU_TEMP_NAMES = {0: "Board NTC", 1: "RTC", 2: "HV ADC1", 3: "HV ADC2", 5: "Shunt ADC"}
+
+
 def decode_bmu_temps(data: bytes, st: BmsState):
-    # 0x1620 — 7 bytes. Byte 0 is `BoardTempNum`, the count of valid board
-    # temps; bytes 1..6 are up to 6 temp values, °C = raw − 50. On this pack
-    # count is always 0 (board-temp feature not configured) and the iBMS
-    # tool exports no BoardTemp CSV. Bytes 1..6 carry firmware-default stub
-    # values (e.g. `47 47 00 00 45 00` constant across captures) that look
-    # like real temps but should be ignored when count == 0.
+    # 0x1620 — 7 bytes, °C = raw − 50. Raw 0 is what the UI shows as −50 °C
+    # for the sensors this pack doesn't have (Board NTC, HV ADC2), so it is
+    # reported as None. These are chip-internal temps and run a few °C above
+    # the pack NTCs.
     st.bmu_temps = data
-    if len(data) >= 1:
-        count = data[0]
-        st.bmu_temps_c = [(b - 50) for b in data[1:1 + count]]
-    else:
-        st.bmu_temps_c = []
+    st.bmu_temps_c = [{"name": name, "c": (data[i] - 50) if data[i] else None}
+                      for i, name in BMU_TEMP_NAMES.items() if i < len(data)]
 
 
 WAKE_SOURCE_BITS = ("KL15", "OBC", "RTC", "CP", "CAN")
@@ -804,19 +1010,34 @@ def decode_wake_source(data: bytes, st: BmsState):
 
 
 def decode_shunt_state(data: bytes, st: BmsState):
-    # 0x0E40 — 7 bytes. Bytes 0..1 BE i16 ÷ 10 = Hall current in A
-    # using the same sign convention as 0x2800 pack_a: positive = charging
-    # into pack, negative = discharge. The 14-hour charge capture has 30,234
-    # paired 0x0E40/0x2800 samples with r=0.9991 and Hall about +1.4 A above
-    # the 0x2800 shunt. During rapid driving transients earlier captures show
-    # larger residuals, likely because the Hall and shunt have different
-    # bandwidths or measure different points in the HV path. Use 0x2800 as
-    # the authoritative pack current; 0x0E40 is a cross-check / sensor-health
-    # indicator.
-    # Bytes 2..6 are constant (FD FF F4 00 02) across captures — UNKNOWN.
+    # 0x0E40 — 7 bytes, the iBMS BMS-tab "Shunt state" row:
+    #   0..1  BE i16 ÷ 10  shunt current (A), before zero calibration
+    #   2     u8           UNKNOWN (0xFD constant)
+    #   3..4  BE i16 ÷ 10  zero-current calib (A)   (−1.2 A on this pack)
+    #   5..6  BE u16 ÷ 10  zeroing range (A)        (0.2 A)
+    # Same sign convention as 0x2800 pack_a (positive = charging). 0x2800 is
+    # this reading plus the zero calib, which is the constant ~1.2–1.4 A gap
+    # between the two. Use 0x2800 as the authoritative pack current.
     st.shunt_state = data
-    if len(data) >= 2:
-        st.hall_current_a = _be_i16(data, 0) / 10.0
+    if len(data) >= 7:
+        st.shunt_current_a = _be_i16(data, 0) / 10.0
+        st.shunt_zero_calib_a = _be_i16(data, 3) / 10.0
+        st.shunt_zero_range_a = _be_u16(data, 5) / 10.0
+
+
+def _decode_hall(name: str):
+    # 0x0E70 (Hall1) / 0x0E71 (Hall2) — 8 bytes, the iBMS "Hall state" rows.
+    # Only bytes 4..5 (zeroing range ÷ 10 A, = 1.0 A) have been seen non-zero;
+    # the positions of the other three columns are TENTATIVE.
+    def _set(data: bytes, st: BmsState):
+        if len(data) >= 8:
+            st.hall[name] = {
+                "current_a": _be_i16(data, 0) / 10.0,
+                "monitor_v": _be_u16(data, 2) / 1000.0,
+                "zero_range_a": _be_u16(data, 4) / 10.0,
+                "zero_calib_a": _be_i16(data, 6) / 10.0,
+            }
+    return _set
 
 
 def decode_peak_v(data: bytes) -> list:
@@ -845,6 +1066,13 @@ def decode_peak_t(data: bytes) -> list:
 def _store(attr):
     def _set(data: bytes, st: BmsState):
         setattr(st, attr, data)
+    return _set
+
+
+def _store_ident(name: str, as_hex: bool = False):
+    def _set(data: bytes, st: BmsState):
+        st.ident[name] = (data.hex().upper() if as_hex
+                          else data.decode("ascii", errors="replace").rstrip("\x00"))
     return _set
 
 
@@ -884,40 +1112,69 @@ ALL_POLLS = [
     (0x2838, _store_peak("min_temps", decode_peak_t)),
     # Alarms
     (0x4000, _store("alarms_raw")),
-    # Charging cluster
-    (0x0900, _store("charging_flags")),
-    (0x0901, _store("charging_meas")),
-    (0x0902, _store("charging_state")),
+    # Hlss (contactor) cluster
+    (0x0900, decode_hlss_state),
+    (0x0901, _store("hlss_feedback")),
+    (0x0902, _store("hlss_current")),
     # BMU on-board rails
     (0x1600, decode_bmu_power),
     (0x1620, decode_bmu_temps),
     (0x0E00, decode_hv_detect),
     (0x0E40, decode_shunt_state),
+    (0x0E70, _decode_hall("Hall1")),
+    (0x0E71, _decode_hall("Hall2")),
     # Wake-source candidates ("On-board volt" sub-tab) — TENTATIVE
     (0x0F50, decode_wake_source),
     (0x0F60, _store("wake_block_f60")),
     (0x0F10, _store("wake_block_f10")),
     (0x0F30, _store("wake_block_f30")),
-    # Cell health
-    (0x0EA0, _store("balance_a")),
-    (0x0EA1, _store("balance_b")),
+    # Charge port (Charge info tab)
+    (0x0EA0, _store("port_temps")),
+    (0x0EA1, _store("port_volts")),
     (0x2803, _store("cell_extremum")),
     (0x2804, _store("cell_index")),
-    # 0x0ED0..0x0ED7: 8 open-wire DIDs in the cluster, but only 4 respond on
-    # this pack (0x0ED0/0x0ED1/0x0ED2/0x0ED5). The other 4 return NRC every
-    # poll — wasted bus time. Confirmed by matching the iBMS PC Utility's own
-    # poll set: 33 DIDs total, none of the silent four. Drop them here too.
+    # 0x0ED0 = CC resistance + CC voltage, 0x0ED1 = the same for CC2,
+    # 0x0ED2 = CP freq + duty; 0x0ED5 answers but is UNKNOWN. The rest of
+    # 0x0ED0..0x0ED7 are rejected (NRC 0x31) on this pack, so they are skipped.
     *[(did, _store_open_wire(did)) for did in (0x0ED0, 0x0ED1, 0x0ED2, 0x0ED5)],
-    # Extended identity / config
-    (0xA503, _store("ident_503")),
-    (0xA505, _store("ident_505")),
-    (0xA50D, _store("ident_50d")),
+]
+
+
+def _store_limit(did: int):
+    def _set(data: bytes, st: BmsState):
+        st.limit_raw[did] = data
+    return _set
+
+
+def _store_str(attr):
+    def _set(data: bytes, st: BmsState):
+        setattr(st, attr, data.decode("ascii", errors="replace").rstrip("\x00"))
+    return _set
+
+
+# (DID, decoder) for blocks that never change while connected: identity
+# strings, pack topology, battery config, alarm-threshold tables. Read once at startup instead of on
+# every cycle.
+STATIC_POLLS = [
+    (0xF195, _store_str("fw_version")),
+    (0xA50F, _store_str("hw_string")),
+    (0xA500, lambda d, st: setattr(st, "discovery", d[0] if d else None)),
+    (0x0202, lambda d, st: setattr(st, "cell_index_map", list(d))),
+    (0x0205, lambda d, st: setattr(st, "probe_channel_map", list(d))),
     (0x0100, _store("batt_config")),
+    (0xA503, _store("ident_503")),
+    (0xA505, _store_ident("fwid")),
+    (0xA50D, _store_ident("hwid", as_hex=True)),
+    (0xA501, _store_ident("vendor")),
+    (0xA502, _store_ident("product")),
+    (0xA506, _store_ident("burn_id")),
+    (0xA507, _store_ident("scid")),
+    *[(did, _store_limit(did)) for did in LIMIT_DIDS],
 ]
 
 
 # Documented in bms/README.md but not in ALL_POLLS: mostly static blocks
-# (calibration tables, X700 IoT config, unmapped ranges). --probe reads each
+# (calibration / alarm-threshold tables, unmapped ranges). --probe reads each
 # once at startup and stores the raw hex so two packs can be diffed without
 # a decode. Silent DIDs cost RESPONSE_TIMEOUT each, so this can take a
 # couple of minutes on a live bus.
@@ -925,11 +1182,11 @@ PROBE_DIDS = sorted({
     *range(0x0103, 0x0106), *(d for d in range(0x0200, 0x020C) if d not in (0x0202, 0x0205)),
     0x0620, 0x0621, *range(0x0641, 0x0649), 0x064E, 0x0670, 0x0671,
     0x0905, 0x0960, 0x0961, 0x0962,
-    0x0E11, 0x0E21, 0x0E61, *range(0x0E70, 0x0E73), 0x0EF0,
+    0x0E11, 0x0E21, 0x0E61, 0x0E72, 0x0EF0,
     0x2832, 0x283A, 0x2850,
     0x3010, *range(0x3030, 0x3094), *range(0x30A0, 0x30E7), *range(0x3140, 0x3154),
     0x4011, 0x4012, 0x4019, 0x401A,
-    0xA501, 0xA502, 0xA506, 0xA507, 0xA50E,
+    0x30E0, 0xA50E,
 })
 
 
@@ -944,28 +1201,43 @@ def probe_once(transport, st: BmsState, lock: threading.Lock):
             st.probe[f"0x{did:04X}"] = val
 
 
-def read_identity(transport, st: BmsState):
-    try:
-        st.fw_version = transport.read_did(0xF195).decode("ascii", errors="replace").rstrip("\x00")
-    except (IsoTpError, UdsError) as e:
-        st.last_error = f"0xF195: {e}"
-    try:
-        st.hw_string = transport.read_did(0xA50F).decode("ascii", errors="replace").rstrip("\x00")
-    except (IsoTpError, UdsError) as e:
-        st.last_error = f"0xA50F: {e}"
-    try:
-        d = transport.read_did(0xA500)
-        st.discovery = d[0] if d else None
-    except (IsoTpError, UdsError) as e:
-        st.last_error = f"0xA500: {e}"
-    try:
-        st.cell_index_map = list(transport.read_did(0x0202))
-    except (IsoTpError, UdsError) as e:
-        st.last_error = f"0x0202: {e}"
-    try:
-        st.probe_channel_map = list(transport.read_did(0x0205))
-    except (IsoTpError, UdsError) as e:
-        st.last_error = f"0x0205: {e}"
+STATIC_TIMEOUT_TRIES = 5
+
+
+def read_static(transport, st: BmsState, lock: threading.Lock, pending: list) -> list:
+    """Try each pending (did, decoder, tries) once; return the ones still owed.
+
+    Called every cycle until the list is empty, so a block that isn't
+    available yet still lands — under --replay nothing has streamed in when
+    the poller starts. A DID the BMS rejects (NRC) is dropped at once; one
+    that times out is dropped after STATIC_TIMEOUT_TRIES, and a timeout ends
+    the pass so a silent DID costs at most one timeout per cycle.
+    """
+    still = []
+    for i, (did, decoder, tries) in enumerate(pending):
+        try:
+            data = transport.read_did(did)
+        except UdsNrc as e:
+            with lock:
+                st.last_error = f"0x{did:04X}: {e}"
+            continue
+        except UdsError:          # replay: not streamed in yet
+            still.append((did, decoder, tries))
+            continue
+        except IsoTpError as e:
+            with lock:
+                st.last_error = f"0x{did:04X}: {e}"
+            if tries + 1 < STATIC_TIMEOUT_TRIES:
+                still.append((did, decoder, tries + 1))
+            return still + pending[i + 1:]
+        with lock:
+            decoder(data, st)
+    return still
+
+
+# ponytail: a DID that never answers costs RESPONSE_TIMEOUT every cycle; add
+# a per-DID back-off if a pack turns up that ignores one.
+POLL_ABORT_AFTER = 3
 
 
 def poll_once(transport, st: BmsState, lock: threading.Lock, jsonl=None):
@@ -975,24 +1247,32 @@ def poll_once(transport, st: BmsState, lock: threading.Lock, jsonl=None):
     wall-clock ``ts``) per successful cycle.
 
     Per-DID UdsError is non-fatal — leaves that field stale and continues.
-    IsoTpError signals a transport-level problem and aborts the cycle so we
-    don't hammer a wedged bus.
+    So does a lone IsoTpError (timeout, bus error): one DID the BMS ignores
+    must not starve the ones after it. POLL_ABORT_AFTER of them in a row
+    mean the bus itself is down and abort the cycle, so a dead bus costs a
+    few timeouts per cycle rather than one per DID.
     """
     start = time.monotonic()
     any_ok = False
+    failed = 0
 
     for did, decoder in ALL_POLLS:
         try:
             data = transport.read_did(did)
         except UdsError as e:
+            failed = 0      # the BMS answered, just not with data
             with lock:
                 st.last_error = f"0x{did:04X}: {e}"
             continue
         except IsoTpError as e:
+            failed += 1
             with lock:
-                st.polls_err += 1
                 st.last_error = f"0x{did:04X}: {e}"
-            return
+                if failed >= POLL_ABORT_AFTER:
+                    st.polls_err += 1
+                    return
+            continue
+        failed = 0
         with lock:
             decoder(data, st)
             any_ok = True
@@ -1018,11 +1298,13 @@ def poller_thread(transport, st: BmsState, lock: threading.Lock,
         transport.drain()
         with lock:
             pass  # let any startup race settle
-        read_identity(transport, st)
+        pending = [(did, dec, 0) for did, dec in STATIC_POLLS]
         if probe:
             probe_once(transport, st, lock)
         next_t = time.monotonic()
         while not stop_event.is_set():
+            if pending:
+                pending = read_static(transport, st, lock, pending)
             poll_once(transport, st, lock, jsonl)
             next_t += period
             slack = next_t - time.monotonic()
@@ -1196,9 +1478,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <nav class="topbar">
   <span class="title">BMS Diagnostics for Solectrac Tractor</span>
   <a href="#overview">Overview</a>
-  <a href="#charging">Charging</a>
+  <a href="#limits">Limits</a>
+  <a href="#hlss">Contactors</a>
   <a href="#bmu">BMU</a>
-  <a href="#cellhealth">Cell health</a>
+  <a href="#chargeport">Charge port</a>
   <a href="#identity">Identity</a>
   <span class="conn" id="conn">connecting…</span>
 </nav>
@@ -1212,7 +1495,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <table id="ov-counters"></table>
       </div>
       <div class="panel">
-        <h3>Status / alarm count (0x4000 byte 0)</h3>
+        <h3>Charge session status (0x4000)</h3>
         <div id="ov-alarms"></div>
       </div>
     </div>
@@ -1237,21 +1520,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <section id="charging">
-    <h2>Charging cluster</h2>
-    <div class="grid cols-3">
-      <div class="panel">
-        <h3>0x0900 flags</h3>
-        <div id="ch-flags"></div>
-      </div>
-      <div class="panel">
-        <h3>0x0901 measurements <span class="tent">head u16s opaque</span></h3>
-        <div id="ch-meas"></div>
-      </div>
-      <div class="panel">
-        <h3>0x0902 unused / zero</h3>
-        <div id="ch-state"></div>
-      </div>
+  <section id="limits">
+    <h2>Protection limits</h2>
+    <div class="panel">
+      <h3>Alarm thresholds (0x30xx) vs live values</h3>
+      <table id="limits-table"></table>
+      <div class="sub" style="margin-top:8px;">Margin is the distance from the live value to LVL 1; a badge marks the highest level currently crossed. Thresholds are read once at startup.</div>
+    </div>
+  </section>
+
+  <section id="hlss">
+    <h2>Contactors (Hlss state)</h2>
+    <div class="panel">
+      <h3>0x0900 state / 0x0901 feedback voltage / 0x0902 feedback current</h3>
+      <table id="hlss-table"></table>
+    </div>
+    <div class="panel" style="margin-top:12px;">
+      <h3>Open / close events since startup</h3>
+      <table id="hlss-events"></table>
     </div>
   </section>
 
@@ -1267,7 +1553,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div id="bmu-hv"></div>
       </div>
       <div class="panel">
-        <h3>Shunt / Hall (0x0E40)</h3>
+        <h3>Shunt (0x0E40) / Hall (0x0E70, 0x0E71)</h3>
         <div id="bmu-shunt"></div>
       </div>
       <div class="panel">
@@ -1277,21 +1563,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <section id="cellhealth">
-    <h2>Cell health</h2>
+  <section id="chargeport">
+    <h2>Charge port</h2>
     <div class="grid cols-2">
       <div class="panel">
-        <h3>Balancing (0x0EA0 / 0x0EA1)</h3>
-        <div id="ch-balance"></div>
+        <h3>Port temps / volts (0x0EA0 / 0x0EA1)</h3>
+        <div id="cp-port"></div>
       </div>
       <div class="panel">
-        <h3>Open-wire / short flags (0x0ED0–0x0ED7)</h3>
-        <table id="ch-openwire"></table>
+        <h3>CC / CC2 / CP (0x0ED0–0x0ED2)</h3>
+        <table id="cp-cc"></table>
       </div>
     </div>
     <div class="panel" style="margin-top:12px;">
-      <h3>Cell extremum (0x2803 / 0x2804)</h3>
-      <table id="ch-extremum"></table>
+      <h3>Charge capacity blocks (0x2803 / 0x2804) <span class="tent">TENTATIVE</span></h3>
+      <table id="cp-cap"></table>
     </div>
   </section>
 
@@ -1303,12 +1589,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <table id="id-basic"></table>
       </div>
       <div class="panel">
-        <h3>Batt config (0x0100) <span class="tent">TENTATIVE</span></h3>
+        <h3>Batt config (0x0100)</h3>
         <table id="id-battconfig"></table>
       </div>
     </div>
     <div class="panel" style="margin-top:12px;">
-      <h3>Identity/status blocks (UNKNOWN layouts)</h3>
+      <h3>Unidentified identity block</h3>
       <table id="id-extra"></table>
     </div>
     <div class="panel" style="margin-top:12px;">
@@ -1359,16 +1645,16 @@ function beU16(hex, off) {
   if (!hex || hex.length < (off + 2) * 2) return null;
   return parseInt(hex.slice(off * 2, off * 2 + 4), 16);
 }
-function leU16Bytes(bytes, off) {
-  if (!bytes || bytes.length < off + 2) return null;
-  return bytes[off] | (bytes[off + 1] << 8);
-}
 function bigNum(label, value, unit, sub) {
   return `<div class="panel">
     <h3>${label}</h3>
     <div class="bignum">${value}<span class="unit">${unit || ''}</span></div>
     ${sub ? `<div class="sub">${sub}</div>` : ''}
   </div>`;
+}
+// For strings that come off the wire, a capture or the command line.
+function esc(v) {
+  return String(v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 }
 function row(label, value) {
   return `<tr><td class="tag">${label}</td><td class="num">${value}</td></tr>`;
@@ -1397,6 +1683,7 @@ function renderOverview(s) {
   $('ov-counters').innerHTML = [
     row('Cells', fmtInt(p.cell_count)),
     row('State code', p.state_code == null ? dash : `${p.state_code} (raw, meaning unknown)`),
+    row('Remaining (rated capacity × SOC)', fmtNum(p.remaining_ah, 1, 'Ah')),
     row('Charged (session)', fmtNum(p.charge_ah_session, 1, 'Ah')),
     row('Discharged (session)', fmtNum(p.discharge_ah_session, 1, 'Ah')),
     row('Charged (lifetime)', fmtNum(p.charge_ah, 0, 'Ah')),
@@ -1406,7 +1693,10 @@ function renderOverview(s) {
     row('Discharge time (session)', fmtDur(p.discharge_time_s_session)),
     row('Charge time (Σ)', fmtDur(p.charge_time_s)),
     row('Discharge time (Σ)', fmtDur(p.discharge_time_s)),
-    row('Cycles (raw, unverified)', fmtInt(p.cycles_raw)),
+    row('Cycle count', fmtInt(p.cycle_count)),
+    row('BMS clock', p.rtc || dash),
+    row('BMS clock − host clock', p.rtc_offset_s == null ? dash
+        : (p.rtc_offset_s < 0 ? '−' : '+') + fmtDur(Math.abs(p.rtc_offset_s))),
     row('Heartbeat', p.heartbeat == null ? dash : '0x' + p.heartbeat.toString(16).padStart(2, '0').toUpperCase()),
   ].join('');
 
@@ -1423,23 +1713,27 @@ function renderCells(cells) {
     $('ov-cells-summary').textContent = '';
     return;
   }
-  const vmin = Math.min(...cells);
-  const vmax = Math.max(...cells);
+  // null = no reading (0xFFFF on the wire); kept out of min / max / avg.
+  const valid = cells.filter(mv => mv != null);
+  const vmin = Math.min(...valid);
+  const vmax = Math.max(...valid);
   const span = Math.max(1, vmax - vmin);
   const html = cells.map((mv, i) => {
-    const cls = mv === vmax && vmax !== vmin ? 'max'
+    const cls = mv == null ? '' : mv === vmax && vmax !== vmin ? 'max'
               : mv === vmin && vmax !== vmin ? 'min' : '';
-    const pct = ((mv - vmin) / span) * 100;
+    const pct = mv == null ? 0 : ((mv - vmin) / span) * 100;
     return `<div class="cell ${cls}">
       <span class="n">#${(i + 1).toString().padStart(2, '0')}</span>
-      <span class="mv">${mv} mV</span>
+      <span class="mv">${mv == null ? 'Invalid' : mv + ' mV'}</span>
       <div class="bar"><div style="width:${pct.toFixed(1)}%"></div></div>
     </div>`;
   }).join('');
   $('ov-cells').innerHTML = html;
-  const avg = (cells.reduce((a, b) => a + b, 0) / cells.length).toFixed(1);
+  if (!valid.length) { $('ov-cells-summary').textContent = ''; return; }
+  const avg = (valid.reduce((a, b) => a + b, 0) / valid.length).toFixed(1);
   $('ov-cells-summary').textContent =
-    `min ${vmin}  max ${vmax}  Δ ${vmax - vmin} mV  avg ${avg} mV`;
+    `min ${vmin}  max ${vmax}  Δ ${vmax - vmin} mV  avg ${avg} mV` +
+    (valid.length < cells.length ? `  (${cells.length - valid.length} invalid)` : '');
 }
 
 function renderTemps(temps) {
@@ -1448,7 +1742,7 @@ function renderTemps(temps) {
     return;
   }
   $('ov-temps').innerHTML = temps.map((t, i) =>
-    `<div class="t"><div class="n">NTC ${i + 1}</div><div class="v">${t}°</div></div>`
+    `<div class="t"><div class="n">NTC ${i + 1}</div><div class="v">${t == null ? 'Invalid' : t + '°'}</div></div>`
   ).join('');
 }
 
@@ -1482,90 +1776,63 @@ function renderAlarms(hex) {
   const bytes = parseHexBytes(hex);
   if (!bytes.length) { root.innerHTML = `<div class="sub">${dash}</div>`; return; }
 
-  const alarmCount = bytes[0];
-  const countHtml = alarmCount === 0
-    ? '<span class="badge ok">0</span>'
-    : `<span class="badge warn">${alarmCount} tentative</span>`;
-  const chargerStatus = bytes.length > 5 ? bytes[5] : null;
-  const vRaw = leU16Bytes(bytes, 6);
-  const iRaw = bytes.length > 8 ? bytes[8] : null;
-  const vOffset = chargerStatus === 0x02 ? 51.2 : chargerStatus === 0x03 ? 76.8 : null;
-  const mirrorV = vRaw != null && vOffset != null ? (vRaw / 10) + vOffset : null;
-  const mirrorA = iRaw != null ? iRaw / 10 : null;
-  const statusBlock = bytes.slice(1, 5).map(byteHex).join(' ');
+  // Layout per bms/README.md "0x4000": bytes 5..8 mirror FF50E5 data[0..3].
+  const vRaw = beU16(hex, 5);
+  const iRaw = beU16(hex, 7);
+  const elapsed = beU16(hex, 9);
+  const remaining = beU16(hex, 11);
+  const statusBlock = bytes.slice(0, 5).map(byteHex).join(' ');
   const tailSentinel = bytes.length >= 31 && bytes.slice(26, 31).every(b => b === 0xFF);
 
   root.innerHTML = `<table>
-    ${row('Byte 0 alarm count', countHtml)}
-    ${row('Bytes 1..4 status', `<span class="hex">${statusBlock || dash}</span>`)}
-    ${row('Charger status mirror (byte 5)', byteHex(chargerStatus))}
-    ${row('Charger voltage mirror', mirrorV == null ? dash : fmtNum(mirrorV, 1, 'V'))}
-    ${row('Charger current mirror (byte 8)', mirrorA == null ? dash : fmtNum(mirrorA, 1, 'A'))}
-    ${row('Byte 9', byteHex(bytes.length > 9 ? bytes[9] : null))}
-    ${row('Byte 10 counter/status', byteHex(bytes.length > 10 ? bytes[10] : null))}
+    ${row('Bytes 0..4 status', `<span class="hex">${statusBlock || dash}</span>`)}
+    ${row('Charger output voltage (bytes 5..6)', vRaw == null ? dash : fmtNum(vRaw / 10, 1, 'V'))}
+    ${row('Charger output current (bytes 7..8)', iRaw == null ? dash : fmtNum(iRaw / 10, 1, 'A'))}
+    ${row('Charging elapsed (bytes 9..10)', fmtDur(elapsed))}
+    ${row('Remaining (bytes 11..12)', remaining === 0xFFFF ? dash : fmtDur(remaining))}
     ${row('Tail 26..30', tailSentinel ? '<span class="badge ok">0xFF sentinels</span>' : '<span class="badge warn">not all 0xFF</span>')}
   </table>
-  <div class="sub" style="margin-top:8px;">0x4000 is mixed status/charger telemetry: byte 0 = alarm count (matches iBMS XLSX <code>Alarm number</code> column 1:1); bytes 5..8 mirror FF50E5 data[0..3] (charger V/A). Byte 9 is unknown and is not part of the charger-current mirror. F108F3 (broadcast bus) carries the per-fault bitmap, not 0x4000.</div>
+  <div class="sub" style="margin-top:8px;">0x4000 is charge-session status: bytes 0..4 are status flags (byte 0 = 02 whenever a charger is present; it is not an alarm count), bytes 5..8 mirror FF50E5 data[0..3] (charger output V/A, BE u16 × 0.1), bytes 9..12 are charging elapsed / remaining seconds. F108F3 (broadcast bus) carries the per-fault bitmap, not 0x4000.</div>
   <div class="hex" style="margin-top:8px;">${hexSpaced(hex)}</div>`;
 }
 
-function renderCharging(c) {
-  // 0x0900 flags
-  const f = c.flags;
-  let flagsHtml;
-  if (!f) flagsHtml = `<div class="sub">${dash}</div>`;
-  else {
-    const b0 = parseInt(f.slice(0, 2), 16);
-    const b2 = f.length >= 6 ? parseInt(f.slice(4, 6), 16) : 0;
-    const conn = b0 ? '<span class="badge ok">connected</span>' : '<span class="badge">not connected</span>';
-    const s2 = b2 ? '<span class="badge ok">active</span>' : '<span class="badge">inactive</span>';
-    flagsHtml = `<table>${row('Charger conn (byte 0)', conn)}${row('S2 (byte 2)', s2)}</table>
-      <div class="hex" style="margin-top:8px;">${hexSpaced(f)}</div>`;
+function renderLimits(rows) {
+  if (!rows || !rows.length) {
+    $('limits-table').innerHTML = `<tbody><tr><td class="sub">${dash}</td></tr></tbody>`;
+    return;
   }
-  $('ch-flags').innerHTML = flagsHtml;
+  const body = rows.map(r => {
+    const f = v => v == null ? dash : `${Number(v).toFixed(r.decimals)} ${r.unit}`;
+    const lv = r.levels.slice(0, 3).map(l => `<td class="num">${l ? (r.over ? '≥ ' : '≤ ') + f(l.thr) : dash}</td>`).join('');
+    const badge = r.hit ? ` <span class="badge err">LVL ${r.hit}</span>` : '';
+    return `<tr><td class="tag">${r.name}</td><td class="num">${f(r.live)}</td>${lv}
+      <td class="num">${f(r.margin)}${badge}</td></tr>`;
+  }).join('');
+  $('limits-table').innerHTML = `<thead><tr><th>Fault</th><th>Live</th><th>LVL 1</th><th>LVL 2</th><th>LVL 3</th><th>Margin</th></tr></thead><tbody>${body}</tbody>`;
+}
 
-  // 0x0901 measurements
-  const m = c.meas;
-  let measHtml;
-  if (!m || m.length < 28) measHtml = `<div class="sub">${dash}</div>`;
-  else {
-    // Bytes 0..1 BE and 4..5 BE: paired dynamic u16s, stable in 13100..13290
-    // raw band across both L1 (110 V) and L2 (240 V) full SOC sweeps —
-    // mains-invariant, weakly correlated with pack V (r ≈ 0.4 L2 / 0.1 L1).
-    // Confirmed NOT in any column of iBMS exports (`Charging 0x94` 17 cols
-    // and `System state 0x93` 51 cols, 14k+ rows scanned). Wire-only field
-    // the iBMS UI doesn't surface — likely an internal reference / ADC
-    // readback. Display as raw u16 only.
-    const raw1 = beU16(m, 0);
-    const raw2 = beU16(m, 4);
-    const ccSentinel = m.slice(20, 28).toUpperCase() === 'FFFFFFFF';
-    measHtml = `<table>
-      ${row('Bytes 0..1 BE u16 (opaque)', `<span class="hex">${raw1}</span>`)}
-      ${row('Bytes 4..5 BE u16 (opaque)', `<span class="hex">${raw2}</span>`)}
-      ${row('CC / CC2 Resistance', ccSentinel
-          ? '<span class="badge">sentinel (Invalid)</span>'
-          : `<span class="hex">${m.slice(20, 28).match(/.{2}/g).join(' ')}</span>`)}
-    </table>
-    <div class="hex" style="margin-top:8px;">${hexSpaced(m)}</div>`;
+function renderHlssEvents(events) {
+  if (!events || !events.length) {
+    $('hlss-events').innerHTML = `<tbody><tr><td class="sub">none yet</td></tr></tbody>`;
+    return;
   }
-  $('ch-meas').innerHTML = measHtml;
+  const body = events.slice().reverse().map(e => `<tr><td class="tag">${e.ts}</td><td>${e.name}</td>
+    <td>${e.closed ? '<span class="badge ok">Close</span>' : '<span class="badge warn">Open</span>'}</td>
+    <td class="num">${e.pack_a == null ? dash : e.pack_a.toFixed(1) + ' A'}</td></tr>`).join('');
+  $('hlss-events').innerHTML = `<thead><tr><th>Host time</th><th>Switch</th><th>Went</th><th>Pack current</th></tr></thead><tbody>${body}</tbody>`;
+}
 
-  // 0x0902 — invariant all-zero on this pack across L1 + L2 full sweeps.
-  // Maps to CP freq/duty + 3× port-temp slots, all of which appear as
-  // "Invalid" / 0 in the iBMS `Charging 0x94` XLSX export — unused on
-  // this BMS variant. Any non-zero would be genuinely unexpected.
-  const st = c.state;
-  let stateHtml;
-  if (!st) stateHtml = `<div class="sub">${dash}</div>`;
-  else {
-    const nonZero = /[1-9a-f]/i.test(st);
-    const badge = nonZero
-      ? '<span class="badge err">non-zero — unexpected on this pack</span>'
-      : '<span class="badge ok">all zero (unused on this variant)</span>';
-    stateHtml = `<div>${badge}</div>
-      <div class="hex" style="margin-top:8px;">${hexSpaced(st)}</div>`;
+function renderHlss(rows) {
+  // 0x0900 / 0x0901 / 0x0902 decoded server-side into one row per fitted slot.
+  if (!rows || !rows.length) {
+    $('hlss-table').innerHTML = `<tbody><tr><td class="sub">${dash}</td></tr></tbody>`;
+    return;
   }
-  $('ch-state').innerHTML = stateHtml;
+  const body = rows.map(r => `<tr><td class="tag">${r.name}</td>
+    <td>${r.closed ? '<span class="badge ok">Close</span>' : '<span class="badge">Open</span>'}</td>
+    <td class="num">${r.feedback_v == null ? dash : r.feedback_v.toFixed(3) + ' V'}</td>
+    <td class="num">${r.feedback_raw == null ? dash : r.feedback_raw}</td></tr>`).join('');
+  $('hlss-table').innerHTML = `<thead><tr><th>Switch</th><th>State</th><th>Feedback voltage</th><th>Feedback current (raw)</th></tr></thead><tbody>${body}</tbody>`;
 }
 
 function renderBmu(b) {
@@ -1577,91 +1844,79 @@ function renderBmu(b) {
   } else {
     $('bmu-power').innerHTML = `<div class="sub">${dash}</div>`;
   }
-  // 0x0E00 HV detection
-  if (b.hv_detect_pack_v != null) {
-    $('bmu-hv').innerHTML = `<div class="bignum">${b.hv_detect_pack_v.toFixed(1)}<span class="unit">V</span></div>
-      <div class="sub">HV1 — u16 [0:2] ÷ 10; bytes [2:4] repeat it (HV2)</div>
+  // 0x0E00 HV detection: B+, HV1..HV5 (null = Invalid)
+  const hv = b.hv_v || [];
+  if (hv.length) {
+    const names = ['B+', 'HV1 (Main+)', 'HV2', 'HV3', 'HV4', 'HV5'];
+    $('bmu-hv').innerHTML = `<table>${hv.map((v, i) => row(names[i] || `#${i}`, v == null ? 'Invalid' : v.toFixed(1) + ' V')).join('')}</table>
       <div class="hex" style="margin-top:8px;">${hexSpaced(b.hv_detect)}</div>`;
   } else {
     $('bmu-hv').innerHTML = `<div class="sub">${dash}</div>`;
   }
-  // 0x0E40 Hall current sensor (bytes 0..1 BE i16 ÷ 10 A/bit)
-  if (b.hall_current_a != null) {
-    const hall = b.hall_current_a.toFixed(1);
-    $('bmu-shunt').innerHTML = `<div class="bignum">${hall >= 0 ? '+' : ''}${hall}<span class="unit">A</span></div>
-      <div class="sub">Hall current — i16 BE ÷ 10. Reads +1.4 A higher than 0x2800 shunt (BMS self-draw).</div>
+  // 0x0E40 shunt state + 0x0E70 / 0x0E71 Hall state
+  if (b.shunt_current_a != null) {
+    const amps = v => (v >= 0 ? '+' : '') + v.toFixed(1) + ' A';
+    const hallRows = Object.keys(b.hall || {}).sort().map(k => {
+      const h = b.hall[k];
+      return row(k, `${amps(h.current_a)}, zeroing ${h.zero_range_a.toFixed(1)} A`);
+    }).join('');
+    $('bmu-shunt').innerHTML = `<table>
+        ${row('Shunt current', amps(b.shunt_current_a))}
+        ${row('Zero-current calib', amps(b.shunt_zero_calib_a))}
+        ${row('Zeroing range', b.shunt_zero_range_a.toFixed(1) + ' A')}
+        ${hallRows}
+      </table>
+      <div class="sub">0x2800 pack current = shunt current + zero calib.</div>
       <div class="hex" style="margin-top:8px;">${hexSpaced(b.shunt_state)}</div>`;
   } else {
     $('bmu-shunt').innerHTML = `<div class="sub">${dash}</div>`;
   }
-  // 0x1620 on-board temps. Byte 0 is BoardTempNum (count); on this pack
-  // it's 0, so no on-board temps are configured. The remaining bytes are
-  // firmware stub values and must NOT be displayed as live temps.
-  if (b.temps) {
-    const count = b.temps.length >= 2 ? parseInt(b.temps.slice(0, 2), 16) : 0;
-    if (count === 0) {
-      $('bmu-temps').innerHTML = `<div class="sub">no on-board temps configured (BoardTempNum = 0)</div>
-        <div class="hex" style="margin-top:8px;">${hexSpaced(b.temps)}</div>`;
-    } else {
-      const temps_c = b.temps_c || [];
-      const rows = temps_c.map((v, i) => row(`NTC #${i}`, `${v}°C`)).join('');
-      $('bmu-temps').innerHTML = `<table>${rows}</table>
-        <div class="hex" style="margin-top:8px;">${hexSpaced(b.temps)}</div>`;
-    }
+  // 0x1620 on-board temps, decoded server-side (c null = sensor not fitted)
+  const temps = b.temps_c || [];
+  if (temps.length) {
+    $('bmu-temps').innerHTML = `<table>${temps.map(t => row(t.name, t.c == null ? 'not fitted' : `${t.c}°C`)).join('')}</table>
+      <div class="hex" style="margin-top:8px;">${hexSpaced(b.temps)}</div>`;
   } else {
     $('bmu-temps').innerHTML = `<div class="sub">${dash}</div>`;
   }
 }
 
-function renderCellHealth(c) {
-  // Balancing
-  const balHtml = ['balance_a', 'balance_b'].map((k, i) => {
-    const did = 0xEA0 + i;
-    const raw = c[k];
-    if (!raw) return row(`0x0${did.toString(16).toUpperCase()}`, dash);
-    const allFF = /^([fF]{2})+$/.test(raw);
-    const status = allFF
-      ? '<span class="badge ok">no balancing (all 0xFF)</span>'
-      : '<span class="badge warn">active</span>';
-    return row(`0x0${did.toString(16).toUpperCase()}`, status) +
-      `<tr><td></td><td><span class="hex">${hexSpaced(raw)}</span></td></tr>`;
-  }).join('');
-  $('ch-balance').innerHTML = `<table>${balHtml}</table>`;
-
-  // Open-wire table
-  const ow = c.open_wire || {};
-  const keys = Object.keys(ow).sort();
-  if (!keys.length) {
-    $('ch-openwire').innerHTML = `<tbody><tr><td class="sub">${dash}</td></tr></tbody>`;
+function renderChargePort(c) {
+  // 0x0EA0: 5 port temps (raw − 50, FF = Invalid); 0x0EA1: 5 × BE u16 volts
+  // (FFFF = Invalid, scale unknown — never seen valid on this pack).
+  const names = ['SCH_T1', 'SCH_T2', 'SCH_T3', 'FCH_T1', 'FCH_T2'];
+  const t = parseHexBytes(c.port_temps), v = c.port_volts || '';
+  if (!t.length) {
+    $('cp-port').innerHTML = `<div class="sub">${dash}</div>`;
   } else {
-    const rows = keys.map(k => {
-      const raw = ow[k];
-      const did = parseInt(k, 16);
-      const bytes = parseHexBytes(raw);
-      const allZero = bytes.length && bytes.every(b => b === 0);
-      const allFF = bytes.length && bytes.every(b => b === 0xFF);
-      let tag;
-      let aux = '';
-
-      if ((did === 0x0ED0 || did === 0x0ED1) && bytes.length >= 2) {
-        const maskOk = bytes[0] === 0xFF && bytes[1] === 0xFF;
-        tag = maskOk
-          ? '<span class="badge ok">no-fault mask</span>'
-          : '<span class="badge warn">mask changed</span>';
-        if (bytes.length >= 4) aux = `tail ${beU16(raw, 2)}`;
-      } else if (allZero || allFF) {
-        tag = '<span class="badge ok">clear</span>';
-      } else {
-        tag = '<span class="badge warn">non-clear</span>';
-      }
-
-      return `<tr><td class="tag">${k}</td><td>${tag}</td><td>${aux || dash}</td><td class="hex">${hexSpaced(raw)}</td></tr>`;
-    }).join('');
-    $('ch-openwire').innerHTML = `<thead><tr><th>DID</th><th>State</th><th>Aux</th><th>Raw</th></tr></thead><tbody>${rows}</tbody>`;
+    $('cp-port').innerHTML = `<table>${names.map((n, i) => {
+      const temp = t[i] == null || t[i] === 0xFF ? 'Invalid' : `${t[i] - 50}°C`;
+      const raw = v.length >= i * 4 + 4 ? beU16(v, i * 2) : null;
+      const volt = raw == null || raw === 0xFFFF ? 'Invalid' : `raw ${raw}`;
+      return row(n, `${temp} / ${volt}`);
+    }).join('')}</table>`;
   }
 
-  // Cell extremum
-  $('ch-extremum').innerHTML = `<tbody>
+  // 0x0ED0 / 0x0ED1: BE u16 resistance (FFFF = Invalid) + BE u16 voltage mV.
+  // 0x0ED2: CP frequency + duty (both 0 on this pack; scales unverified).
+  const ow = c.open_wire || {};
+  const cc = (did, label) => {
+    const raw = ow[did];
+    if (!raw || raw.length < 8) return row(label, dash);
+    const r = beU16(raw, 0);
+    return row(label, `${r === 0xFFFF ? 'Invalid' : r} Ω / ${(beU16(raw, 2) / 1000).toFixed(3)} V`);
+  };
+  const cp = ow['0x0ED2'];
+  $('cp-cc').innerHTML = `<tbody>
+    ${cc('0x0ED0', 'CC resistance / voltage')}
+    ${cc('0x0ED1', 'CC2 resistance / voltage')}
+    ${row('CP PWM freq / duty (raw)', cp && cp.length >= 8 ? `${beU16(cp, 0)} / ${beU16(cp, 2)}` : dash)}
+    ${row('0x0ED5 (unknown)', `<span class="hex">${hexSpaced(ow['0x0ED5'] || '')}</span>`)}
+  </tbody>`;
+
+  // 0x2803 / 0x2804 feed the Charge info tab's "Real cap remain" / "Chg cap"
+  // / "Time to charge" cells; all 0xFF (Invalid) when not charging.
+  $('cp-cap').innerHTML = `<tbody>
     ${row('0x2803', `<span class="hex">${hexSpaced(c.cell_extremum)}</span>`)}
     ${row('0x2804', `<span class="hex">${hexSpaced(c.cell_index)}</span>`)}
   </tbody>`;
@@ -1671,8 +1926,13 @@ function renderIdentity(id) {
   const cellMap = id.cell_index_map || [];
   const probeMap = id.probe_channel_map || [];
   $('id-basic').innerHTML = `<tbody>
-    ${row('Firmware (0xF195)', id.fw_version || dash)}
-    ${row('Hardware (0xA50F)', id.hw_string || dash)}
+    ${row('Firmware (0xF195)', esc(id.fw_version || dash))}
+    ${row('Hardware (0xA50F)', esc(id.hw_string || dash))}
+    ${row('Vendor / product (0xA501 / 0xA502)', esc(`${id.vendor || dash} / ${id.product || dash}`))}
+    ${row('FWID (0xA505)', esc(id.fwid || dash))}
+    ${row('BurnId (0xA506)', esc(id.burn_id || dash))}
+    ${row('HWID (0xA50D)', esc(id.hwid || dash))}
+    ${row('SCID (0xA507)', esc(id.scid || dash))}
     ${row('Discovery (0xA500)', id.discovery == null ? dash : '0x' + id.discovery.toString(16).padStart(2, '0').toUpperCase())}
     ${row('Cell map (0x0202)', cellMap.length ? cellMap.join(' ') : dash)}
     ${row('Probe map (0x0205)', probeMap.length ? probeMap.join(' ') : dash)}
@@ -1683,71 +1943,74 @@ function renderIdentity(id) {
   if (!bc || bc.length < 42) {
     $('id-battconfig').innerHTML = `<tbody><tr><td class="sub">${dash}</td></tr></tbody>`;
   } else {
-    const chem = '0x' + bc.slice(0, 2).toUpperCase();
+    const chemRaw = parseInt(bc.slice(0, 2), 16);
+    const chem = chemRaw === 6 ? 'NiCoMn (0x06)' : '0x' + bc.slice(0, 2).toUpperCase();
     const cap = (beU16(bc, 1) / 10).toFixed(1) + ' Ah';
     const curr = (beU16(bc, 3) / 10).toFixed(1) + ' A';
     const volt = (beU16(bc, 5) / 10).toFixed(1) + ' V';
-    const f7 = (beU16(bc, 7) / 10).toFixed(1);
-    const f9 = (beU16(bc, 9) / 10).toFixed(1);
+    const f7 = (beU16(bc, 7) / 10).toFixed(1) + ' A';
+    const f9 = (beU16(bc, 9) / 10).toFixed(1) + ' A';
     const series = beU16(bc, 11);
     const par = beU16(bc, 13);
     const ntc = beU16(bc, 15);
-    const f17 = (beU16(bc, 17) / 10).toFixed(1);
-    const isoc = (beU16(bc, 19) / 10).toFixed(1) + ' %';
+    const isoc = (beU16(bc, 17) / 10).toFixed(1) + ' %';
+    const f19 = (beU16(bc, 19) / 10).toFixed(1);
     $('id-battconfig').innerHTML = `<tbody>
-      ${row('Chemistry enum (byte 0)', chem)}
+      ${row('Batt. type', chem)}
       ${row('Rated capacity', cap)}
       ${row('Rated current', curr)}
       ${row('Rated voltage', volt)}
-      ${row('Field@7 <span class="tent">TENT.</span>', f7)}
-      ${row('Field@9 <span class="tent">TENT.</span>', f9)}
+      ${row('Rated DC current', f7)}
+      ${row('Rated AC current', f9)}
       ${row('Series count', series)}
-      ${row('Field@13 <span class="tent">TENT.</span>', par)}
+      ${row('"parallel" (iBMS label; pack is 20S1P)', par)}
       ${row('NTC count', ntc)}
-      ${row('Field@17 <span class="tent">TENT.</span>', f17)}
-      ${row('Initial SOC <span class="tent">TENT.</span>', isoc)}
+      ${row('Initial SOC', isoc)}
+      ${row('Field@19 <span class="tent">UNKNOWN</span>', f19)}
     </tbody>`;
   }
 
   // Extra identity raw blocks
   $('id-extra').innerHTML = `<thead><tr><th>DID</th><th>Length</th><th>Raw</th></tr></thead>
     <tbody>
-      ${['ident_503', 'ident_505', 'ident_50d'].map((k, i) => {
-        const did = ['0xA503', '0xA505', '0xA50D'][i];
-        const raw = id[k] || '';
-        return `<tr><td class="tag">${did}</td><td class="num">${raw.length / 2} B</td><td class="hex">${hexSpaced(raw)}</td></tr>`;
-      }).join('')}
+      <tr><td class="tag">0xA503</td><td class="num">${(id.ident_503 || '').length / 2} B</td><td class="hex">${hexSpaced(id.ident_503 || '')}</td></tr>
     </tbody>`;
 }
 
 function renderComms(c) {
   $('id-comms').innerHTML = `<tbody>
-    ${row('Transport', c.transport || dash)}
+    ${row('Transport', esc(c.transport || dash))}
     ${row('Polls OK', c.polls_ok)}
     ${row('Polls error', c.polls_err)}
     ${row('Avg poll time', fmtNum(c.avg_poll_ms, 0, 'ms'))}
     ${row('Data age', c.age_s == null ? dash : fmtNum(c.age_s, 1, 's'))}
-    ${row('Last error', c.last_error || '<span class="badge ok">none</span>')}
+    ${row('Last error', c.last_error ? esc(c.last_error) : '<span class="badge ok">none</span>')}
   </tbody>`;
 }
 
 // ---- Polling ------------------------------------------------------------
 
-let lastOk = 0;
 async function refresh() {
   try {
     const r = await fetch('/state', { cache: 'no-store' });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const s = await r.json();
     renderOverview(s);
-    renderCharging(s.charging);
+    renderLimits(s.limits);
+    renderHlss(s.hlss);
+    renderHlssEvents(s.hlss_events);
     renderBmu(s.bmu);
-    renderCellHealth(s.cell_health);
+    renderChargePort(s.charge_port);
     renderIdentity(s.identity);
     renderComms(s.comms);
-    lastOk = Date.now();
-    $('conn').textContent = `connected · ${s.comms.transport}`;
-    $('conn').className = 'conn ok';
+    // A good fetch only proves this script is up. The BMS is live only if
+    // a poll cycle finished recently.
+    const c = s.comms;
+    const stale = c.age_s == null || c.age_s > Math.max(5, 3 * c.period_s);
+    $('conn').textContent = !stale ? `connected · ${c.transport}`
+      : (c.age_s == null ? 'no BMS data yet' : `no BMS data for ${fmtDur(c.age_s)}`)
+        + (c.last_error ? ` · ${c.last_error}` : '');
+    $('conn').className = stale ? 'conn err' : 'conn ok';
   } catch (e) {
     $('conn').textContent = `error: ${e.message}`;
     $('conn').className = 'conn err';
@@ -1834,7 +2097,7 @@ def main():
                         "with: diff <(jq -S . a.jsonl) <(jq -S . b.jsonl)")
     p.add_argument("--probe", action="store_true",
                    help="also read every documented-but-unpolled DID once at "
-                        "startup (calibration tables, X700, unmapped ranges) "
+                        "startup (calibration tables, unmapped ranges) "
                         "and expose the raw hex under 'probe' in /state and "
                         "--jsonl. Takes up to a few minutes on a live bus.")
     # Replay
@@ -1858,10 +2121,11 @@ def main():
     transport = open_transport(args)
     state = BmsState()
     state.transport_desc = transport.describe()
+    state.replay = bool(args.replay)
     lock = threading.Lock()
     stop_event = threading.Event()
 
-    period = 1.0 / args.rate
+    period = state.poll_period_s = 1.0 / args.rate
     jsonl = open(args.jsonl, "a") if args.jsonl else None
     poller = threading.Thread(
         target=poller_thread,

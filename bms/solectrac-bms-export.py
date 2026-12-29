@@ -28,6 +28,7 @@ Don't run it while driving or charging.
 import argparse
 import datetime
 import importlib.util
+import os
 import pathlib
 import sys
 import time
@@ -188,12 +189,22 @@ def read_live(args, since, until):
             want = [b for i, (ts, b) in enumerate(heads)
                     if ts_dt(ts) <= until
                     and (i + 1 == len(heads) or ts_dt(heads[i + 1][0]) >= since)]
-            for n, b in enumerate(want):
-                for p in range(b * PAGES_PER_BLOCK, (b + 1) * PAGES_PER_BLOCK):
-                    d = upload_retry(tp, page_addr(p), PAGE_DATA)
-                    if d:
-                        pages[p] = d
-                    print(f"\rblock {n + 1}/{len(want)} page {p}", end="", file=sys.stderr)
+            # The BMS has been reset by now, so whatever stops the read
+            # early, keep the pages already in hand and export those.
+            try:
+                for n, b in enumerate(want):
+                    for p in range(b * PAGES_PER_BLOCK, (b + 1) * PAGES_PER_BLOCK):
+                        try:
+                            d = upload_retry(tp, page_addr(p), PAGE_DATA)
+                        except Nrc as e:
+                            print(f"\n  skipping page {p}: {e}", file=sys.stderr)
+                            continue
+                        if d:
+                            pages[p] = d
+                        print(f"\rblock {n + 1}/{len(want)} page {p}", end="", file=sys.stderr)
+            except (KeyboardInterrupt, can.CanError, OSError) as e:
+                print(f"\nstopped early ({e!r}); exporting the {len(pages)} pages read so far",
+                      file=sys.stderr)
             print(file=sys.stderr)
             order = [b for _, b in heads]
             return pages, order
@@ -304,9 +315,10 @@ def text(b):
 
 
 def dec_voltages(p):
-    n = p[10]
+    n = min(p[10], (len(p) - 11) // 2)      # a corrupt record can claim more cells than it holds
     return ([p[0], p[1], tenth(u16(p, 2)), tenth(int.from_bytes(p[4:6], "big", signed=True)),
-             u16(p, 6), u16(p, 8) - 1, n] + [u16(p, 11 + 2 * i) for i in range(n)])
+             u16(p, 6), u16(p, 8) - 1, p[10]]
+            + [v if v != 0xFFFF else "Invalid" for v in (u16(p, 11 + 2 * i) for i in range(n))])
 
 
 def dec_temps(p):
@@ -322,9 +334,9 @@ def dec_alarms(p):
     n = u16(p, 0)
     row = [n] + [""] * len(ALARMS)
     for i in range(n):              # (alarm id, level) pairs
-        aid, lvl = p[2 + 2 * i], p[3 + 2 * i]
-        if aid < len(ALARMS):
-            row[1 + aid] = f"Lvl {lvl} Alarm"
+        name = ALARM_IDS.get(p[2 + 2 * i])
+        if name:                    # an unknown id still shows in the count
+            row[1 + ALARMS.index(name)] = f"Lvl {p[3 + 2 * i]} Alarm"
     return row
 
 
@@ -347,13 +359,15 @@ def dec_times(p):
 RESET_SOURCE = {1: "Powered On"}
 SYSTEM_STATE = {2: "Discharging", 3: "Charging"}
 WAKE_BITS = ["KL15", "OBC", "RTC", "CP", "CAN"]
-RELAY = {1: "Close"}
+RELAY = {0: "Open", 1: "Close"}
 CALIBRATION = {0: "Not Triggered"}
 
 
 def dec_system(p):
-    def fault(b, ok):
-        return ok if b == 0xFF else b
+    def fault(b, i):                # alarm id; iBMS leaves the two "Other" columns numeric
+        if b == 0xFF:
+            return "No Fault" if i in (4, 8) else "NoFault"
+        return b if i in (4, 8) else ALARM_IDS.get(b, b)
     return ([p[2], u16(p, 3), RESET_SOURCE.get(p[5], p[5]),
              tenth(u16(p, 6)), tenth(u16(p, 8)), u16(p, 10), u16(p, 12) // 10,
              u16(p, 14), u16(p, 16), u16(p, 18),
@@ -362,7 +376,7 @@ def dec_system(p):
              tenth(u16(p, 22)), tenth(u16(p, 24))] +
             [hv(u16(p, o)) for o in (26, 28, 30, 32, 34)] +
             list(p[36:40]) +
-            [fault(b, "No Fault" if i in (4, 8) else "NoFault") for i, b in enumerate(p[40:49])] +
+            [fault(b, i) for i, b in enumerate(p[40:49])] +
             [CALIBRATION.get(p[49], p[49]), CALIBRATION.get(p[50], p[50])] +
             ["", 0, 0, 0, 0, 0, 0] +       # not in the record; iBMS writes these constants
             [p[51], RELAY.get(p[52], p[52]), RELAY.get(p[53], p[53])] + [""] * 6)
@@ -371,14 +385,19 @@ def dec_system(p):
 CHARGER_CONN = {2: "AC Chg"}
 S2_STATE = {0: "Open"}
 LOCK_STATE = {0: "Unlocked"}
+# Seen when AC was removed mid-charge. Bit 2 is "input voltage abnormal" in
+# the charger's own J1939 status byte too, so this is probably that bitmask
+# (TENTATIVE); only the one value is confirmed.
+CHARGER_FAULT = {0: "", 4: "Abnormal Input Volt."}
 
 
 def dec_charging(p):
-    # Bytes 13..17 and 22..26 were all-zero in every reference row, so the
+    # Bytes 13..15 and 22..26 were all-zero in every reference row, so the
     # field boundaries inside them are TENTATIVE.
     fault = u32(p, 13)
     return [CHARGER_CONN.get(p[2], p[2]), u16(p, 3), tenth(u16(p, 5)), tenth(u16(p, 7)),
-            tenth(u16(p, 9)), tenth(u16(p, 11)), fault or "", S2_STATE.get(p[17], p[17]),
+            tenth(u16(p, 9)), tenth(u16(p, 11)), CHARGER_FAULT.get(fault, fault),
+            S2_STATE.get(p[17], p[17]),
             u16(p, 18), u16(p, 20), u16(p, 22), u16(p, 24), LOCK_STATE.get(p[26], p[26]),
             temp(p[27]), temp(p[28]), temp(p[29])]
 
@@ -411,6 +430,12 @@ PrechargeFail CurAbnormal BmsSysFault HvilFault RlyFault HeatFault Cc2ConnFault
 CcConnFault CpConnFault HeatSenAbnormal PoleSenAbnormal EleLockFault MultiChgConn
 BattCountMismatch TeNumMismatch SupVoltAbnormal CrashFault""".split() + [
     "Thermal failure", "Hood Sensor", "ShortCur failure"]
+
+# Alarm id -> name. Ids 0, 1, 4, 5, 8 and 35 are confirmed to equal the sheet
+# column index and 0x88 is confirmed as ChargerComm (column 52), so the id is
+# not simply the column index; the rest of 0..43 is assumed by position
+# (TENTATIVE). iBMS showed no name for ids 44, 58, 149 and 223.
+ALARM_IDS = {i: ALARMS[i] for i in range(44)} | {0x88: "ChargerComm"}
 
 # type -> (sheet name, column headers after Time, decoder); iBMS sheet order.
 SHEETS = {
@@ -537,6 +562,9 @@ def main():
     else:
         if not args.channel:
             ap.error("--channel is required (or use --replay)")
+        # Fail on an unwritable output before resetting the BMS, not after.
+        if not os.access(pathlib.Path(args.output).resolve().parent, os.W_OK):
+            ap.error(f"cannot write {args.output}")
         since = args.since or datetime.datetime.now() - datetime.timedelta(days=args.days)
         pages, order = read_live(args, since, until)
 
