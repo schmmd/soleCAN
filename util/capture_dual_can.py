@@ -254,6 +254,10 @@ def main() -> int:
                     # Newline so we don't overwrite the status line.
                     sys.stderr.write(f"\n  iso-tp error on 0x{did:04X}: {e}\n")
                     sys.stderr.flush()
+                    # Drop the tail of a late or broken reply, or it would
+                    # be read as the answer to the next sweep's requests.
+                    while diag_reader.get_message(timeout=0.05) is not None:
+                        pass
                     break
 
             if args.duration and (time.monotonic() - started) >= args.duration:
