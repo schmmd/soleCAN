@@ -591,6 +591,7 @@ def evaluate_alerts(state: State, now: float) -> List[Tuple[str, str]]:
     # Stale BMS heartbeat while VC says we're awake.
     if (state.frames > 100
             and state.vc_state_raw.value == 0x0C
+            and not state.vc_state_raw.is_stale(now)
             and state.pack_i_a.is_stale(now)):
         alerts.append(("CRIT", "no F100 frame from BMS in > 2 s"))
 
