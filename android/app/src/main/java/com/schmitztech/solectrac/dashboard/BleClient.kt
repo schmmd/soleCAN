@@ -208,9 +208,14 @@ class BleClient(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) = onMain(g) {
-            // Proceed regardless of status: a failed negotiation just leaves the
-            // default 23-byte MTU, and frame reassembly copes with any chunk size.
             Log.i(TAG, "MTU=$mtu status=$status")
+            // The firmware always notifies BLE_CHUNK_BYTES (180) at a time, and
+            // a notification longer than MTU-3 is truncated rather than split,
+            // so a smaller MTU silently loses bytes from every frame.
+            if (status != BluetoothGatt.GATT_SUCCESS || mtu < MIN_MTU) {
+                dropAndRetry("MTU negotiation failed (mtu $mtu, status $status)")
+                return@onMain
+            }
             if (!g.discoverServices()) dropAndRetry("Service discovery failed to start")
         }
 
@@ -333,6 +338,8 @@ class BleClient(
     companion object {
         private const val TAG = "BleClient"
         private const val SETUP_TIMEOUT_MS = 15_000L
+        // Firmware BLE_CHUNK_BYTES (180) + 3-byte ATT notification header.
+        private const val MIN_MTU = 183
         val NUS_SVC: UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
         val NUS_TX:  UUID = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
