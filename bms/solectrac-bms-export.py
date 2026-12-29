@@ -28,6 +28,7 @@ Don't run it while driving or charging.
 import argparse
 import datetime
 import importlib.util
+import os
 import pathlib
 import sys
 import time
@@ -188,12 +189,22 @@ def read_live(args, since, until):
             want = [b for i, (ts, b) in enumerate(heads)
                     if ts_dt(ts) <= until
                     and (i + 1 == len(heads) or ts_dt(heads[i + 1][0]) >= since)]
-            for n, b in enumerate(want):
-                for p in range(b * PAGES_PER_BLOCK, (b + 1) * PAGES_PER_BLOCK):
-                    d = upload_retry(tp, page_addr(p), PAGE_DATA)
-                    if d:
-                        pages[p] = d
-                    print(f"\rblock {n + 1}/{len(want)} page {p}", end="", file=sys.stderr)
+            # The BMS has been reset by now, so whatever stops the read
+            # early, keep the pages already in hand and export those.
+            try:
+                for n, b in enumerate(want):
+                    for p in range(b * PAGES_PER_BLOCK, (b + 1) * PAGES_PER_BLOCK):
+                        try:
+                            d = upload_retry(tp, page_addr(p), PAGE_DATA)
+                        except Nrc as e:
+                            print(f"\n  skipping page {p}: {e}", file=sys.stderr)
+                            continue
+                        if d:
+                            pages[p] = d
+                        print(f"\rblock {n + 1}/{len(want)} page {p}", end="", file=sys.stderr)
+            except (KeyboardInterrupt, can.CanError, OSError) as e:
+                print(f"\nstopped early ({e!r}); exporting the {len(pages)} pages read so far",
+                      file=sys.stderr)
             print(file=sys.stderr)
             order = [b for _, b in heads]
             return pages, order
@@ -551,6 +562,9 @@ def main():
     else:
         if not args.channel:
             ap.error("--channel is required (or use --replay)")
+        # Fail on an unwritable output before resetting the BMS, not after.
+        if not os.access(pathlib.Path(args.output).resolve().parent, os.W_OK):
+            ap.error(f"cannot write {args.output}")
         since = args.since or datetime.datetime.now() - datetime.timedelta(days=args.days)
         pages, order = read_live(args, since, until)
 
