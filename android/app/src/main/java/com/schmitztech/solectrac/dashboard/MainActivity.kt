@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -19,6 +20,7 @@ import android.webkit.WebViewClient
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import com.schmitztech.solectrac.dashboard.databinding.ActivityMainBinding
 import org.json.JSONObject
 
@@ -50,7 +52,7 @@ class MainActivity : AppCompatActivity(), BleClient.Listener {
     ) { results ->
         if (results.values.all { it }) {
             permissionsPermanentlyDenied = false
-            ble.start()
+            startBle()
         } else {
             permissionsPermanentlyDenied = results.filterValues { !it }.keys
                 .any { !shouldShowRequestPermissionRationale(it) }
@@ -82,7 +84,7 @@ class MainActivity : AppCompatActivity(), BleClient.Listener {
     override fun onStart() {
         super.onStart()
         val missing = missingPermissions()
-        if (missing.isEmpty()) ble.start()
+        if (missing.isEmpty()) startBle()
         else permissionLauncher.launch(missing.toTypedArray())
     }
 
@@ -102,6 +104,20 @@ class MainActivity : AppCompatActivity(), BleClient.Listener {
         ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
     }
 
+    // Android ≤ 11 returns no BLE scan results at all while the system Location
+    // toggle is off, even with the permission granted — which would otherwise
+    // look like "No device found" with no hint why.
+    private fun locationOffBlocksScan(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+            !LocationManagerCompat.isLocationEnabled(getSystemService(LocationManager::class.java))
+
+    private fun startBle() {
+        if (locationOffBlocksScan()) {
+            b.status.text = "Location is off — tap Scan to turn it on (needed for Bluetooth scanning)"
+            b.scanBtn.visibility = View.VISIBLE
+        } else ble.start()
+    }
+
     private fun bluetoothEnabled(): Boolean =
         getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
 
@@ -117,6 +133,8 @@ class MainActivity : AppCompatActivity(), BleClient.Listener {
                 )
             missing.isNotEmpty() ->
                 permissionLauncher.launch(missing.toTypedArray())
+            locationOffBlocksScan() ->
+                startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
             !bluetoothEnabled() ->
                 enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
             else -> ble.rescan()

@@ -66,7 +66,8 @@ working tree automatically; omit the build-arg to ship `unknown`.
 ## Permissions
 
 - Android 12+: `BLUETOOTH_SCAN` (with `neverForLocation`) and `BLUETOOTH_CONNECT`.
-- Android ≤ 11: `ACCESS_FINE_LOCATION` (required for BLE scans on legacy APIs).
+- Android ≤ 11: `ACCESS_FINE_LOCATION` (required for BLE scans on legacy APIs); the
+  system Location toggle must also be on, and the app prompts for it.
 
 ## Wire protocol
 
