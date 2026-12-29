@@ -1359,6 +1359,20 @@ static void checkCanQuietSleep() {
     // it awake.
     if (now - g_last_http_ms < CAN_QUIET_SLEEP_MS) return;
 
+#if defined(HAS_SD)
+    // Park the card first. The writer task is still logging the 1 Hz JSON
+    // snapshot, and sleeping under one of its writes would tear the file or the
+    // FAT. Take the mutex between its bursts, close both parts and unmount; the
+    // mutex is never given back, so the writer stays blocked until sleep. Up to
+    // a second of ring contents is not written, as at any power-off.
+    if (g_sd_mutex) {
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+        if (g_sd_raw.file)  { g_sd_raw.file.flush();  g_sd_raw.file.close(); }
+        if (g_sd_json.file) { g_sd_json.file.flush(); g_sd_json.file.close(); }
+        SD.end();
+    }
+#endif
+
     WiFi.mode(WIFI_OFF);
     BLEDevice::deinit(true);
     twai_stop();
