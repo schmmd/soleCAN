@@ -591,6 +591,7 @@ def evaluate_alerts(state: State, now: float) -> List[Tuple[str, str]]:
     # Stale BMS heartbeat while VC says we're awake.
     if (state.frames > 100
             and state.vc_state_raw.value == 0x0C
+            and not state.vc_state_raw.is_stale(now)
             and state.pack_i_a.is_stale(now)):
         alerts.append(("CRIT", "no F100 frame from BMS in > 2 s"))
 
@@ -894,7 +895,8 @@ def count_soc_transitions(state: State) -> int:
     """
     n = 0
     last: Optional[float] = None
-    for _ts, sc in state.soc_history:
+    # Snapshot: the reader thread appends to and trims the deque meanwhile.
+    for _ts, sc in list(state.soc_history):
         if last is not None and sc != last:
             n += 1
         last = sc
@@ -912,7 +914,8 @@ def _estimate_soc_eta_s(state: State, target: float,
     each 0.385%/count step for >1000 s in CV taper). Returns None when
     SOC isn't moving in the requested direction.
     """
-    samples = state.soc_history
+    # Snapshot: the reader thread appends to and trims the deque meanwhile.
+    samples = list(state.soc_history)
     if len(samples) < 2:
         return None
     t1, s1 = samples[-1]
@@ -1609,7 +1612,7 @@ def serve_web(state: State, mode: str, host: str, port: int,
                 self._send(200, "text/html; charset=utf-8", html_bytes)
             elif self.path == "/json":
                 body = json.dumps(
-                    state_to_json(state, time.monotonic(), mode)
+                    state_to_json(state, clock(), mode)
                 ).encode("utf-8")
                 self._send(200, "application/json", body)
             else:
@@ -1697,7 +1700,7 @@ async def _ble_run(state: State, mode: str,
     try:
         while reader.is_alive() and not stop_evt.is_set():
             payload = json.dumps(
-                state_to_json(state, time.monotonic(), mode)
+                state_to_json(state, clock(), mode)
             ).encode("utf-8")
             if payload and payload != last_payload and len(payload) <= 0xFFFF:
                 frame = struct.pack(">H", len(payload)) + payload
@@ -1721,6 +1724,13 @@ def serve_ble(state: State, mode: str,
 
 
 # --- main -------------------------------------------------------------------
+
+# The "now" passed to decode() and every renderer. Live it is the wall clock.
+# A replay swaps in the capture's own clock (see main), which runs --timescale
+# times as fast, so staleness, the Wh integration and the SOC ETAs all count
+# the capture's seconds rather than the playback's.
+clock = time.monotonic
+
 
 def main() -> int:
     p = argparse.ArgumentParser(
@@ -1771,6 +1781,20 @@ def main() -> int:
 
     stop_evt = threading.Event()
 
+    # Wall time at which the first replayed frame was shown; the capture clock
+    # is anchored there and advances timescale seconds per wall second.
+    replay_start: Optional[float] = None
+    timescale = args.timescale if args.timescale > 0 else 1.0
+
+    def replay_clock() -> float:
+        if replay_start is None:
+            return time.monotonic()
+        return replay_start + (time.monotonic() - replay_start) * timescale
+
+    if mode != "live":
+        global clock
+        clock = replay_clock
+
     def reader_loop():
         try:
             if mode == "live":
@@ -1780,11 +1804,10 @@ def main() -> int:
                         continue
                     if raw_logger is not None:
                         raw_logger(msg)
-                    decode(msg, state, time.monotonic())
+                    decode(msg, state, clock())
             else:
+                nonlocal replay_start
                 first_msg_ts: Optional[float] = None
-                replay_start: Optional[float] = None
-                timescale = args.timescale if args.timescale > 0 else 1.0
                 for msg in source:
                     if stop_evt.is_set():
                         break
@@ -1806,7 +1829,10 @@ def main() -> int:
                                     if remaining <= 0:
                                         break
                                     time.sleep(min(0.1, remaining))
-                    decode(msg, state, time.monotonic())
+                        now = replay_start + (msg.timestamp - first_msg_ts)
+                    else:
+                        now = clock()
+                    decode(msg, state, now)
                 # signal that replay finished
                 stop_evt.set()
         except Exception as e:
@@ -1826,16 +1852,16 @@ def main() -> int:
             while reader.is_alive() and not stop_evt.is_set():
                 reader.join(timeout=1.0)
         else:
-            with Live(build_layout(state, time.monotonic(), mode),
+            with Live(build_layout(state, clock(), mode),
                       refresh_per_second=args.refresh_hz,
                       screen=True) as live:
                 tick = 1.0 / max(args.refresh_hz, 1.0)
                 while reader.is_alive() and not stop_evt.is_set():
-                    live.update(build_layout(state, time.monotonic(), mode))
+                    live.update(build_layout(state, clock(), mode))
                     time.sleep(tick)
                 # Keep the final frame visible briefly when replay ends.
                 if args.replay:
-                    live.update(build_layout(state, time.monotonic(), mode))
+                    live.update(build_layout(state, clock(), mode))
                     time.sleep(0.5)
     except KeyboardInterrupt:
         pass

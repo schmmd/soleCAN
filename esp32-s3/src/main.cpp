@@ -1359,6 +1359,20 @@ static void checkCanQuietSleep() {
     // it awake.
     if (now - g_last_http_ms < CAN_QUIET_SLEEP_MS) return;
 
+#if defined(HAS_SD)
+    // Park the card first. The writer task is still logging the 1 Hz JSON
+    // snapshot, and sleeping under one of its writes would tear the file or the
+    // FAT. Take the mutex between its bursts, close both parts and unmount; the
+    // mutex is never given back, so the writer stays blocked until sleep. Up to
+    // a second of ring contents is not written, as at any power-off.
+    if (g_sd_mutex) {
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+        if (g_sd_raw.file)  { g_sd_raw.file.flush();  g_sd_raw.file.close(); }
+        if (g_sd_json.file) { g_sd_json.file.flush(); g_sd_json.file.close(); }
+        SD.end();
+    }
+#endif
+
     WiFi.mode(WIFI_OFF);
     BLEDevice::deinit(true);
     twai_stop();
@@ -2289,6 +2303,14 @@ static inline bool usbTextAllowed() {
     return g_usb_mode != USB_KELLY && !slcan_open && !g_usb_sd_stream;
 }
 
+// The one place the USB role changes. An SLCAN session ends with the mode: a
+// client that died without sending `C` would otherwise leave slcan_open set,
+// and frames would keep streaming into the log or the Kelly bridge.
+static void setUsbMode(UsbMode m) {
+    g_usb_mode = m;
+    slcan_open = false;
+}
+
 // Append one formatted line to the ring, and echo it to USB when allowed.
 void logLine(const char* fmt, ...) {
     char buf[192];
@@ -2709,7 +2731,7 @@ void handleUsbPost() {
         server.send(400, "text/plain", "unknown or unavailable mode\r\n");
         return;
     }
-    g_usb_mode = m;
+    setUsbMode(m);
     server.sendHeader("Location", "/usb");
     server.send(303, "text/plain", "");
 }
@@ -2760,9 +2782,17 @@ void handleWifiSave() {
     strlcpy(g_sta_pass, pass.c_str(), sizeof(g_sta_pass));
     saveStaCreds(g_sta_ssid, g_sta_pass);
 
-    WiFi.mode(staConfigured() ? WIFI_AP_STA : WIFI_AP);
-    WiFi.disconnect(false);
-    if (staConfigured()) staBeginJoin();
+    if (staConfigured()) {
+        WiFi.mode(WIFI_AP_STA);
+        WiFi.disconnect(false);
+        staBeginJoin();
+    } else {
+        // Blank SSID -> AP-only. Disconnect before the mode change, as
+        // `wifi clear` does (see tryWifiCommand): once WiFi.mode(WIFI_AP) has
+        // removed the STA interface a disconnect no longer deauths.
+        WiFi.disconnect(/*wifioff=*/true, /*eraseap=*/true);
+        WiFi.mode(WIFI_AP);
+    }
 
     logLine("WiFi: STA reconfigured to \"%s\" (pass %u chars)",
             g_sta_ssid, (unsigned)strlen(g_sta_pass));
@@ -3191,7 +3221,7 @@ static bool tryModeCommand(const char* line) {
     name[n] = '\0';
     UsbMode m;
     if (usbModeFromName(String(name), m)) {
-        g_usb_mode = m;
+        setUsbMode(m);
         Serial.printf("usb mode -> %s\r\n", usbModeName(m));
     } else {
         Serial.printf("usb mode: unknown '%s'\r\n", name);
@@ -3566,11 +3596,13 @@ void socketcandSendFrame(const twai_message_t& msg, int8_t channel) {
     uint32_t now_ms = millis();
     uint32_t secs   = now_ms / 1000;
     uint32_t usecs  = (now_ms % 1000) * 1000;
-    // EFF flag (bit 31) marks the ID as 29-bit extended — python-can expects this.
-    uint32_t id_wire = msg.identifier | (msg.extd ? 0x80000000UL : 0);
+    // As socketcand itself prints them: 8 hex digits for a 29-bit ID, 3 for an
+    // 11-bit one, and no EFF flag bit. python-can tells the two apart by the
+    // field width alone and takes the number as the ID unmasked.
     char line[80];
-    int n = snprintf(line, sizeof(line), "< frame %lX %lu.%06lu ",
-                     (unsigned long)id_wire,
+    int n = snprintf(line, sizeof(line),
+                     msg.extd ? "< frame %08lX %lu.%06lu " : "< frame %03lX %lu.%06lu ",
+                     (unsigned long)msg.identifier,
                      (unsigned long)secs, (unsigned long)usecs);
     for (int i = 0; i < msg.data_length_code && n < (int)sizeof(line) - 4; i++)
         n += snprintf(line + n, sizeof(line) - n, "%02X", msg.data[i]);

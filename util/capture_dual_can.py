@@ -6,9 +6,11 @@ CAN0 (channel 0): BMS diagnostic port — actively polled for the ~30-DID
 CAN1 (channel 1): OBD2 / vehicle bus — passively logged.
 
 Both buses write to one ASC file with msg.channel tagging so frames from
-both share a single host timeline.  Time alignment is automatic: the
-canalystii driver stamps frames with the host monotonic clock, and both
-channels run through one adapter so there's no inter-device offset.
+both share a single host timeline.  The canalystii driver stamps received
+frames with the adapter's own counter, so they are shifted onto the host
+clock (host_stamp in the diagnostics script) to match the logged UDS
+requests; both channels run through one adapter, so there's no inter-device
+offset.
 
 With --diag-port / --obd-port the two buses are instead two SLCAN serial
 ports (e.g. a LilyGo T-2CAN running the lilycan firmware).  Frames are then
@@ -202,7 +204,7 @@ def main() -> int:
             args.diag_channel: [diag_fwd, diag_reader],
             args.obd_channel: [obd_fwd],
         })
-        notifiers = [can.Notifier(diag_bus, [dispatcher])]
+        notifiers = [can.Notifier(diag_bus, [_diag.host_stamp, dispatcher])]
 
     # IsoTp gets a channel-pinning shim around the bus so that, on the shared
     # canalystii bus, its TX frames go out on the diagnostic channel.  The
@@ -252,6 +254,10 @@ def main() -> int:
                     # Newline so we don't overwrite the status line.
                     sys.stderr.write(f"\n  iso-tp error on 0x{did:04X}: {e}\n")
                     sys.stderr.flush()
+                    # Drop the tail of a late or broken reply, or it would
+                    # be read as the answer to the next sweep's requests.
+                    while diag_reader.get_message(timeout=0.05) is not None:
+                        pass
                     break
 
             if args.duration and (time.monotonic() - started) >= args.duration:

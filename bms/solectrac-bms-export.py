@@ -160,6 +160,14 @@ def ring_order(heads):
     return ring[start:] + ring[:start]
 
 
+def reset_to_normal(tp):
+    print("resetting BMS back to normal (11 01)", file=sys.stderr)
+    try:
+        uds(tp, b"\x11\x01")
+    except Exception as e:
+        print(f"  reset failed: {e} -- power-cycle the BMS", file=sys.stderr)
+
+
 def read_live(args, since, until):
     """Returns {page: 2048 bytes} for the blocks overlapping [since, until]."""
     bus = can.Bus(interface=args.interface, channel=args.channel, bitrate=diag.BITRATE)
@@ -167,7 +175,15 @@ def read_live(args, since, until):
     pages = {}
     try:
         print("resetting BMS into history-read mode (11 61)", file=sys.stderr)
-        uds(tp, b"\x11\x61")
+        try:
+            uds(tp, b"\x11\x61")
+        except Nrc:
+            raise           # refused: the BMS never left normal mode
+        except Exception:
+            # No usable reply, but the BMS may have acted on the request
+            # all the same, so put it back before giving up.
+            reset_to_normal(tp)
+            raise
         try:
             time.sleep(3)
             unlock(tp)
@@ -209,11 +225,7 @@ def read_live(args, since, until):
             order = [b for _, b in heads]
             return pages, order
         finally:
-            print("resetting BMS back to normal (11 01)", file=sys.stderr)
-            try:
-                uds(tp, b"\x11\x01")
-            except Exception as e:
-                print(f"  reset failed: {e} -- power-cycle the BMS", file=sys.stderr)
+            reset_to_normal(tp)
     finally:
         bus.shutdown()
 

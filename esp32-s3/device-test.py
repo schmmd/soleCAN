@@ -978,7 +978,7 @@ def stage_inject(args) -> None:
         # and the no-ACK probe.
         send(FIX_PACK)
         pack_id, pack_data = FIX_PACK
-        eff_id = f"{pack_id | 0x80000000:X}"
+        eff_id = f"{pack_id:08X}"   # 8 hex digits, no EFF flag bit
         slcan_line = f"T{pack_id:08X}8{pack_data}".encode()
 
         def slcan_scan(window_s: float) -> bool:
