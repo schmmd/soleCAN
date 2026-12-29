@@ -240,19 +240,21 @@ NRC_NAMES = {
 
 
 def read_did(tp: IsoTp, did: int) -> bytes:
-    tp.send(bytes([0x22, (did >> 8) & 0xFF, did & 0xFF]))
-    payload = tp.recv()
-    if len(payload) >= 3 and payload[0] == 0x7F and payload[1] == 0x22:
-        nrc = payload[2]
-        raise UdsNrc(f"NRC 0x{nrc:02X} {NRC_NAMES.get(nrc, '?')} on DID 0x{did:04X}")
-    if (
-        len(payload) < 3
-        or payload[0] != 0x62
-        or payload[1] != (did >> 8) & 0xFF
-        or payload[2] != did & 0xFF
-    ):
-        raise UdsError(f"malformed response for DID 0x{did:04X}: {payload.hex()}")
-    return payload[3:]
+    req = bytes([0x22, (did >> 8) & 0xFF, did & 0xFF])
+    tp.send(req)
+    deadline = time.monotonic() + RESPONSE_TIMEOUT
+    while True:
+        payload = tp.recv()
+        if len(payload) >= 3 and payload[0] == 0x7F and payload[1] == 0x22:
+            nrc = payload[2]
+            raise UdsNrc(f"NRC 0x{nrc:02X} {NRC_NAMES.get(nrc, '?')} on DID 0x{did:04X}")
+        if payload[:1] == b"\x62" and payload[1:3] == req[1:3]:
+            return payload[3:]
+        # A positive reply to some other DID is the late answer to a request
+        # that already timed out: skip it and keep waiting for ours, or every
+        # later read would be off by one.
+        if payload[:1] != b"\x62" or len(payload) < 3 or time.monotonic() >= deadline:
+            raise UdsError(f"malformed response for DID 0x{did:04X}: {payload.hex()}")
 
 
 # ---------------------------------------------------------------------------
@@ -287,7 +289,15 @@ class LiveTransport:
                 pass
 
     def read_did(self, did: int) -> bytes:
-        return read_did(self.tp, did)
+        try:
+            return read_did(self.tp, did)
+        except (can.CanError, OSError) as e:
+            # Adapter / socket trouble is a failed read, not a reason to stop
+            # polling: a full TX buffer or a brief network drop passes.
+            raise IsoTpError(f"bus error: {e}") from e
+        except IsoTpError:
+            self.drain()    # drop the tail of a late or broken reply
+            raise
 
     def describe(self) -> str:
         return self._desc
@@ -1223,6 +1233,11 @@ def read_static(transport, st: BmsState, lock: threading.Lock, pending: list) ->
     return still
 
 
+# ponytail: a DID that never answers costs RESPONSE_TIMEOUT every cycle; add
+# a per-DID back-off if a pack turns up that ignores one.
+POLL_ABORT_AFTER = 3
+
+
 def poll_once(transport, st: BmsState, lock: threading.Lock, jsonl=None):
     """Poll every DID in ALL_POLLS, updating ``st`` under ``lock``.
 
@@ -1230,24 +1245,32 @@ def poll_once(transport, st: BmsState, lock: threading.Lock, jsonl=None):
     wall-clock ``ts``) per successful cycle.
 
     Per-DID UdsError is non-fatal — leaves that field stale and continues.
-    IsoTpError signals a transport-level problem and aborts the cycle so we
-    don't hammer a wedged bus.
+    So does a lone IsoTpError (timeout, bus error): one DID the BMS ignores
+    must not starve the ones after it. POLL_ABORT_AFTER of them in a row
+    mean the bus itself is down and abort the cycle, so a dead bus costs a
+    few timeouts per cycle rather than one per DID.
     """
     start = time.monotonic()
     any_ok = False
+    failed = 0
 
     for did, decoder in ALL_POLLS:
         try:
             data = transport.read_did(did)
         except UdsError as e:
+            failed = 0      # the BMS answered, just not with data
             with lock:
                 st.last_error = f"0x{did:04X}: {e}"
             continue
         except IsoTpError as e:
+            failed += 1
             with lock:
-                st.polls_err += 1
                 st.last_error = f"0x{did:04X}: {e}"
-            return
+                if failed >= POLL_ABORT_AFTER:
+                    st.polls_err += 1
+                    return
+            continue
+        failed = 0
         with lock:
             decoder(data, st)
             any_ok = True
