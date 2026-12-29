@@ -304,9 +304,10 @@ def text(b):
 
 
 def dec_voltages(p):
-    n = p[10]
+    n = min(p[10], (len(p) - 11) // 2)      # a corrupt record can claim more cells than it holds
     return ([p[0], p[1], tenth(u16(p, 2)), tenth(int.from_bytes(p[4:6], "big", signed=True)),
-             u16(p, 6), u16(p, 8) - 1, n] + [u16(p, 11 + 2 * i) for i in range(n)])
+             u16(p, 6), u16(p, 8) - 1, p[10]]
+            + [v if v != 0xFFFF else "Invalid" for v in (u16(p, 11 + 2 * i) for i in range(n))])
 
 
 def dec_temps(p):
@@ -322,9 +323,9 @@ def dec_alarms(p):
     n = u16(p, 0)
     row = [n] + [""] * len(ALARMS)
     for i in range(n):              # (alarm id, level) pairs
-        aid, lvl = p[2 + 2 * i], p[3 + 2 * i]
-        if aid < len(ALARMS):
-            row[1 + aid] = f"Lvl {lvl} Alarm"
+        name = ALARM_IDS.get(p[2 + 2 * i])
+        if name:                    # an unknown id still shows in the count
+            row[1 + ALARMS.index(name)] = f"Lvl {p[3 + 2 * i]} Alarm"
     return row
 
 
@@ -347,13 +348,15 @@ def dec_times(p):
 RESET_SOURCE = {1: "Powered On"}
 SYSTEM_STATE = {2: "Discharging", 3: "Charging"}
 WAKE_BITS = ["KL15", "OBC", "RTC", "CP", "CAN"]
-RELAY = {1: "Close"}
+RELAY = {0: "Open", 1: "Close"}
 CALIBRATION = {0: "Not Triggered"}
 
 
 def dec_system(p):
-    def fault(b, ok):
-        return ok if b == 0xFF else b
+    def fault(b, i):                # alarm id; iBMS leaves the two "Other" columns numeric
+        if b == 0xFF:
+            return "No Fault" if i in (4, 8) else "NoFault"
+        return b if i in (4, 8) else ALARM_IDS.get(b, b)
     return ([p[2], u16(p, 3), RESET_SOURCE.get(p[5], p[5]),
              tenth(u16(p, 6)), tenth(u16(p, 8)), u16(p, 10), u16(p, 12) // 10,
              u16(p, 14), u16(p, 16), u16(p, 18),
@@ -362,7 +365,7 @@ def dec_system(p):
              tenth(u16(p, 22)), tenth(u16(p, 24))] +
             [hv(u16(p, o)) for o in (26, 28, 30, 32, 34)] +
             list(p[36:40]) +
-            [fault(b, "No Fault" if i in (4, 8) else "NoFault") for i, b in enumerate(p[40:49])] +
+            [fault(b, i) for i, b in enumerate(p[40:49])] +
             [CALIBRATION.get(p[49], p[49]), CALIBRATION.get(p[50], p[50])] +
             ["", 0, 0, 0, 0, 0, 0] +       # not in the record; iBMS writes these constants
             [p[51], RELAY.get(p[52], p[52]), RELAY.get(p[53], p[53])] + [""] * 6)
@@ -411,6 +414,12 @@ PrechargeFail CurAbnormal BmsSysFault HvilFault RlyFault HeatFault Cc2ConnFault
 CcConnFault CpConnFault HeatSenAbnormal PoleSenAbnormal EleLockFault MultiChgConn
 BattCountMismatch TeNumMismatch SupVoltAbnormal CrashFault""".split() + [
     "Thermal failure", "Hood Sensor", "ShortCur failure"]
+
+# Alarm id -> name. Ids 0, 1, 4, 5, 8 and 35 are confirmed to equal the sheet
+# column index and 0x88 is confirmed as ChargerComm (column 52), so the id is
+# not simply the column index; the rest of 0..43 is assumed by position
+# (TENTATIVE). iBMS showed no name for ids 44, 58, 149 and 223.
+ALARM_IDS = {i: ALARMS[i] for i in range(44)} | {0x88: "ChargerComm"}
 
 # type -> (sheet name, column headers after Time, decoder); iBMS sheet order.
 SHEETS = {

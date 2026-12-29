@@ -707,8 +707,9 @@ python3 bms/solectrac-bms-export.py --interface slcan --channel /dev/cu.usbmodem
 python3 bms/solectrac-bms-export.py --replay ibms-history.asc -o export.xlsx
 ```
 
-Everything below was derived from one capture of an iBMS export plus the
-XLSX it produced, then cross-validated: decoding the captured pages
+Everything below was derived from a capture of an iBMS v3.1.8 export plus the
+XLSX it produced, then cross-validated (and checked again against an older
+month-long export capture from 2026-05 with real charging and alarms): decoding the captured pages
 reproduces every row of the iBMS file cell-for-cell (2,170 common
 timestamps × 10 sheets, 0 differing), and a live export with the script
 matched the same file for the overlapping day.
@@ -778,17 +779,17 @@ every 1 s (one observation, TENTATIVE).
 | `0x08` | 51  | subsys count u8, subsys id u8, pack V u16 ×0.1, current i16 ×0.1 A (− = discharge), cell count u16, start index u16 (1-based; iBMS shows −1), cells-in-frame u8, cell mV u16 × n |
 | `0x09` | 11  | subsys count u8, subsys id u8, probe count u16, temp u8 − 40 °C × n |
 | `0x06` | 14  | max-V (subsys u8, cell u8, mV u16), min-V (same), max-T (subsys u8, probe u8, u8 − 40), min-T (same) |
-| `0x87` | 2+2n | alarm count u16, then per alarm: id u8 (0-based column index in the sheet, e.g. `0x23` = `LowSupplyPwr`), level u8 |
+| `0x87` | 2+2n | alarm count u16, then per alarm: id u8, level u8. Ids `0x00` ChgOV, `0x01` DchgOV, `0x04` ChgPackOV, `0x05` DchgPackOV, `0x08` ChgPackVdiff, `0x23` LowSupplyPwr equal the 0-based sheet column index, but `0x88` = ChargerComm (column 52), so the mapping is not the column index throughout; other ids UNKNOWN |
 | `0x89` | 22  | twice (charge, discharge): type u8 (`1` = AH), unit u16 ×0.01, this-time u32, accumulated u32 |
 | `0x95` | 10  | sub-length u16, accumulated charge s u32, accumulated discharge s u32 |
-| `0x93` | 54  | sub-length u16, heartbeat u8, supply mV u16, reset source u8, shown SOC u16 ×0.1, real SOC u16 ×0.1, integral ratio u16, SOH u16 ×0.1, 3× insulation kΩ u16, system state u8, wake-up mask u8 (same bits as DID `0x0F50`), Acc V / HVBPOS / HV1–HV5 u16 ×0.1 (`FFFF` = Invalid), DI1 DI2 SW1 SW2 u8, 9 fault bytes (`FF` = NoFault), empty-cal u8, full-cal u8, relay count u8, relay state u8 × 2 |
+| `0x93` | 54  | sub-length u16, heartbeat u8, supply mV u16, reset source u8, shown SOC u16 ×0.1, real SOC u16 ×0.1, integral ratio u16, SOH u16 ×0.1, 3× insulation kΩ u16, system state u8, wake-up mask u8 (same bits as DID `0x0F50`), Acc V / HVBPOS / HV1–HV5 u16 ×0.1 (`FFFF` = Invalid), DI1 DI2 SW1 SW2 u8, 9 fault bytes (`FF` = NoFault, otherwise an alarm id as in `0x87`), empty-cal u8, full-cal u8, relay count u8, relay state u8 × 2 |
 | `0x94` | 30  | sub-length u16, charger conn u8, elapsed s u16, req V u16 ×0.1, req A u16 ×0.1, out V u16 ×0.1, out A u16 ×0.1, bytes 13–17 fault status + S2 state (TENTATIVE split: u32 + u8), CC Ω u16, CC2 Ω u16, bytes 22–26 CP freq / CP duty / lock state (TENTATIVE split: u16 + u16 + u8), 3× port temp u8 − 40 (`FF` = Invalid) |
 | `0x92` | 114 | sub-length u16, releaseName char[30], SCID char[40], custom-info ver u16, FW zone u8, up time u32 (reads 10010 where iBMS shows 10 — ms, TENTATIVE), mode u8, charging cycles u16, FWID char[16], BurnID char[16] |
 | `0x82` | 70  | VIN char[16], device count u16, then twice: HWID byte[16], FW version char[10] |
 
 Enum values seen so far: reset source `1` = Powered On; system state
 `2` = Discharging, `3` = Charging; charger conn `2` = AC Chg; S2 `0` =
-Open; lock `0` = Unlocked; relay `1` = Close; calibration `0` = Not
+Open; lock `0` = Unlocked; relay `0` = Open, `1` = Close; calibration `0` = Not
 Triggered; mode `6` = Calibrating. Other values are UNKNOWN and the script
 writes them as raw numbers. Sheet columns with no backing bytes (`HALL …`,
 `SOC … count`, `P- VOL` …) are constants iBMS fills in.
