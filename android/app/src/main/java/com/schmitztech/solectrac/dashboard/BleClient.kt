@@ -168,55 +168,60 @@ class BleClient(
         gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
+    /**
+     * Runs [block] on the main thread, unless [g] is no longer the current
+     * connection by then: a stop()/rescan() may have replaced it, and work
+     * queued by the old link must not touch the new one's state.
+     */
+    private fun onMain(g: BluetoothGatt, block: () -> Unit) {
+        handler.post { if (gatt === g) block() }
+    }
+
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
-                BluetoothProfile.STATE_CONNECTED -> {
-                    notifyState(State.CONNECTING, "Negotiating MTU")
+                BluetoothProfile.STATE_CONNECTED -> onMain(g) {
+                    listener.onStateChange(State.CONNECTING, "Negotiating MTU")
                     g.requestMtu(517)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     g.close()
-                    handler.post {
-                        // A stop()/rescan() may already have replaced this gatt;
-                        // only clean up if it's still ours.
-                        if (gatt === g) {
-                            gatt = null
-                            rxBuffer.reset()
-                            listener.onStateChange(
-                                State.DISCONNECTED, "Disconnected (status $status)"
-                            )
-                            if (wantConnected) scheduleReconnect()
-                        }
+                    onMain(g) {
+                        gatt = null
+                        rxBuffer.reset()
+                        listener.onStateChange(
+                            State.DISCONNECTED, "Disconnected (status $status)"
+                        )
+                        if (wantConnected) scheduleReconnect()
                     }
                 }
             }
         }
 
-        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) = onMain(g) {
             // Proceed regardless of status: a failed negotiation just leaves the
             // default 23-byte MTU, and frame reassembly copes with any chunk size.
             Log.i(TAG, "MTU=$mtu status=$status")
             g.discoverServices()
         }
 
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = onMain(g) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                notifyState(State.ERROR, "Service discovery failed ($status)")
+                listener.onStateChange(State.ERROR, "Service discovery failed ($status)")
                 g.disconnect()
-                return
+                return@onMain
             }
             val tx = g.getService(NUS_SVC)?.getCharacteristic(NUS_TX)
             if (tx == null) {
-                notifyState(State.ERROR, "NUS service not found")
+                listener.onStateChange(State.ERROR, "NUS service not found")
                 g.disconnect()
-                return
+                return@onMain
             }
             val cccd = tx.getDescriptor(CCCD_UUID)
             if (cccd == null) {
-                notifyState(State.ERROR, "CCCD descriptor missing")
+                listener.onStateChange(State.ERROR, "CCCD descriptor missing")
                 g.disconnect()
-                return
+                return@onMain
             }
             g.setCharacteristicNotification(tx, true)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -233,15 +238,17 @@ class BleClient(
             g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int
         ) {
             if (descriptor.uuid != CCCD_UUID) return
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                // Without notifications the connection is useless; drop it and
-                // let the reconnect path retry from a fresh scan.
-                notifyState(State.ERROR, "Notify subscribe failed ($status)")
-                g.disconnect()
-                return
+            onMain(g) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    // Without notifications the connection is useless; drop it and
+                    // let the reconnect path retry from a fresh scan.
+                    listener.onStateChange(State.ERROR, "Notify subscribe failed ($status)")
+                    g.disconnect()
+                    return@onMain
+                }
+                reconnectAttempts = 0
+                listener.onStateChange(State.CONNECTED, "Connected")
             }
-            handler.post { reconnectAttempts = 0 }
-            notifyState(State.CONNECTED, "Connected")
         }
 
         // API 33+ hands the payload straight to the callback. The two-arg
@@ -250,7 +257,7 @@ class BleClient(
         override fun onCharacteristicChanged(
             g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray
         ) {
-            onNotification(characteristic, value)
+            onNotification(g, characteristic, value)
         }
 
         @Deprecated("Deprecated in Java")
@@ -263,13 +270,15 @@ class BleClient(
             // notification overwrites it.
             @Suppress("DEPRECATION")
             val value = characteristic.value ?: return
-            onNotification(characteristic, value.copyOf())
+            onNotification(g, characteristic, value.copyOf())
         }
     }
 
-    private fun onNotification(characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+    private fun onNotification(
+        g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray
+    ) {
         if (characteristic.uuid != NUS_TX) return
-        handler.post {
+        onMain(g) {
             rxBuffer.append(value)
             drainFrames()
         }
