@@ -713,11 +713,13 @@ LIMIT_KINDS = {
 
 
 def _cells_v(st, fn):
-    return fn(st.cell_mv) / 1000.0 if st.cell_mv else None
+    mv = [v for v in st.cell_mv if v is not None]
+    return fn(mv) / 1000.0 if mv else None
 
 
 def _temps(st, fn):
-    return fn(st.temp_c) if st.temp_c else None
+    t = [v for v in st.temp_c if v is not None]
+    return fn(t) if t else None
 
 
 def _amps(st, sign):
@@ -920,15 +922,17 @@ def decode_energy(data: bytes, st: BmsState):
 
 
 def decode_cells(data: bytes, st: BmsState):
+    # 0xFFFF / 0xFF are taken as "no reading" (None), the sentinel the other
+    # DIDs and the history export use; neither is a possible cell or NTC value.
     n = len(data) // 2
-    st.cell_mv = [_be_u16(data, i * 2) for i in range(n)]
+    st.cell_mv = [_u16_valid(data, i * 2) for i in range(n)]
 
 
 def decode_temps(data: bytes, st: BmsState):
     # UDS DIDs use a +50 offset (UDAN-internal), not the SAE J1939 +40.
     # Confirmed by disassembling main.U600TemperatureType.MarshalJSON in
     # the iBMS PC Utility: `add eax, 0xffffffce` (= −50).
-    st.temp_c = [b - 50 for b in data]
+    st.temp_c = [None if b == 0xFF else b - 50 for b in data]
 
 
 def decode_hlss_state(data: bytes, st: BmsState):
@@ -1680,23 +1684,27 @@ function renderCells(cells) {
     $('ov-cells-summary').textContent = '';
     return;
   }
-  const vmin = Math.min(...cells);
-  const vmax = Math.max(...cells);
+  // null = no reading (0xFFFF on the wire); kept out of min / max / avg.
+  const valid = cells.filter(mv => mv != null);
+  const vmin = Math.min(...valid);
+  const vmax = Math.max(...valid);
   const span = Math.max(1, vmax - vmin);
   const html = cells.map((mv, i) => {
-    const cls = mv === vmax && vmax !== vmin ? 'max'
+    const cls = mv == null ? '' : mv === vmax && vmax !== vmin ? 'max'
               : mv === vmin && vmax !== vmin ? 'min' : '';
-    const pct = ((mv - vmin) / span) * 100;
+    const pct = mv == null ? 0 : ((mv - vmin) / span) * 100;
     return `<div class="cell ${cls}">
       <span class="n">#${(i + 1).toString().padStart(2, '0')}</span>
-      <span class="mv">${mv} mV</span>
+      <span class="mv">${mv == null ? 'Invalid' : mv + ' mV'}</span>
       <div class="bar"><div style="width:${pct.toFixed(1)}%"></div></div>
     </div>`;
   }).join('');
   $('ov-cells').innerHTML = html;
-  const avg = (cells.reduce((a, b) => a + b, 0) / cells.length).toFixed(1);
+  if (!valid.length) { $('ov-cells-summary').textContent = ''; return; }
+  const avg = (valid.reduce((a, b) => a + b, 0) / valid.length).toFixed(1);
   $('ov-cells-summary').textContent =
-    `min ${vmin}  max ${vmax}  Δ ${vmax - vmin} mV  avg ${avg} mV`;
+    `min ${vmin}  max ${vmax}  Δ ${vmax - vmin} mV  avg ${avg} mV` +
+    (valid.length < cells.length ? `  (${cells.length - valid.length} invalid)` : '');
 }
 
 function renderTemps(temps) {
@@ -1705,7 +1713,7 @@ function renderTemps(temps) {
     return;
   }
   $('ov-temps').innerHTML = temps.map((t, i) =>
-    `<div class="t"><div class="n">NTC ${i + 1}</div><div class="v">${t}°</div></div>`
+    `<div class="t"><div class="n">NTC ${i + 1}</div><div class="v">${t == null ? 'Invalid' : t + '°'}</div></div>`
   ).join('');
 }
 
