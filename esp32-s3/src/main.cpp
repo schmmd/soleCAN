@@ -2768,9 +2768,17 @@ void handleWifiSave() {
     strlcpy(g_sta_pass, pass.c_str(), sizeof(g_sta_pass));
     saveStaCreds(g_sta_ssid, g_sta_pass);
 
-    WiFi.mode(staConfigured() ? WIFI_AP_STA : WIFI_AP);
-    WiFi.disconnect(false);
-    if (staConfigured()) staBeginJoin();
+    if (staConfigured()) {
+        WiFi.mode(WIFI_AP_STA);
+        WiFi.disconnect(false);
+        staBeginJoin();
+    } else {
+        // Blank SSID -> AP-only. Disconnect before the mode change, as
+        // `wifi clear` does (see tryWifiCommand): once WiFi.mode(WIFI_AP) has
+        // removed the STA interface a disconnect no longer deauths.
+        WiFi.disconnect(/*wifioff=*/true, /*eraseap=*/true);
+        WiFi.mode(WIFI_AP);
+    }
 
     logLine("WiFi: STA reconfigured to \"%s\" (pass %u chars)",
             g_sta_ssid, (unsigned)strlen(g_sta_pass));
