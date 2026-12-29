@@ -24,7 +24,7 @@ def _resolve_sha() -> str:
     env_sha = os.environ.get("GIT_SHA")
     if env_sha:
         return env_sha
-    repo = Path(env["PROJECT_DIR"]).parent.parent  # noqa: F821
+    repo = Path(env["PROJECT_DIR"]).parent  # noqa: F821
     try:
         sha = subprocess.check_output(
             ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
@@ -43,7 +43,7 @@ def _resolve_version() -> str:
     env_ver = os.environ.get("GIT_VERSION")
     if env_ver is not None:
         return env_ver.strip()  # CI/Docker: the tag on release builds, else ""
-    repo = Path(env["PROJECT_DIR"]).parent.parent  # noqa: F821
+    repo = Path(env["PROJECT_DIR"]).parent  # noqa: F821
     try:
         return subprocess.check_output(
             ["git", "-C", str(repo), "describe", "--tags", "--exact-match"],
