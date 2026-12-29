@@ -466,8 +466,9 @@ function renderDetail(d){
 }
 // Per-cell battery detail view. Voltages are genuinely per-cell; the 7
 // temperature probes are pack-level (no documented cell mapping) so they get
-// their own section. The per-cell arrays appear only in the full WiFi /json
-// payload — the BLE/minimal payload omits them, so we degrade gracefully.
+// their own section. The per-cell arrays ride in both the WiFi /json and the
+// BLE/minimal payload; their entries are null until the BMS has reported them,
+// so we show a waiting note until the first voltage arrives.
 function renderCellDetail(d){
   var el=document.getElementById('dbody');
   var pc=(d&&d.pack&&d.pack.cells)||{};

@@ -3806,8 +3806,10 @@ static void canStreamFrame(const twai_message_t& msg, unsigned chan) {
 // is unpaired — anyone in range with the NUS UUID can subscribe.
 //
 // MTU: we request 517 server-side; the actual MTU is whatever the client
-// negotiates. BLE_CHUNK_BYTES is conservative so a default-MTU client (23)
-// would still receive valid (if smaller) packets — but the Android app calls
+// negotiates. Chunks are a fixed BLE_CHUNK_BYTES, and a notification longer
+// than MTU-3 is truncated, not split — so the client must negotiate an MTU of
+// at least BLE_CHUNK_BYTES+3 (183) or it loses bytes from every frame. A
+// default-MTU client (23) cannot follow the stream. The Android app calls
 // requestMtu(517) on connect.
 //
 // RX characteristic is exposed for future command/control (e.g. reset session
