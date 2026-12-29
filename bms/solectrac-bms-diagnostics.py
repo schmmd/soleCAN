@@ -1652,6 +1652,10 @@ function bigNum(label, value, unit, sub) {
     ${sub ? `<div class="sub">${sub}</div>` : ''}
   </div>`;
 }
+// For strings that come off the wire, a capture or the command line.
+function esc(v) {
+  return String(v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+}
 function row(label, value) {
   return `<tr><td class="tag">${label}</td><td class="num">${value}</td></tr>`;
 }
@@ -1922,13 +1926,13 @@ function renderIdentity(id) {
   const cellMap = id.cell_index_map || [];
   const probeMap = id.probe_channel_map || [];
   $('id-basic').innerHTML = `<tbody>
-    ${row('Firmware (0xF195)', id.fw_version || dash)}
-    ${row('Hardware (0xA50F)', id.hw_string || dash)}
-    ${row('Vendor / product (0xA501 / 0xA502)', `${id.vendor || dash} / ${id.product || dash}`)}
-    ${row('FWID (0xA505)', id.fwid || dash)}
-    ${row('BurnId (0xA506)', id.burn_id || dash)}
-    ${row('HWID (0xA50D)', id.hwid || dash)}
-    ${row('SCID (0xA507)', id.scid || dash)}
+    ${row('Firmware (0xF195)', esc(id.fw_version || dash))}
+    ${row('Hardware (0xA50F)', esc(id.hw_string || dash))}
+    ${row('Vendor / product (0xA501 / 0xA502)', esc(`${id.vendor || dash} / ${id.product || dash}`))}
+    ${row('FWID (0xA505)', esc(id.fwid || dash))}
+    ${row('BurnId (0xA506)', esc(id.burn_id || dash))}
+    ${row('HWID (0xA50D)', esc(id.hwid || dash))}
+    ${row('SCID (0xA507)', esc(id.scid || dash))}
     ${row('Discovery (0xA500)', id.discovery == null ? dash : '0x' + id.discovery.toString(16).padStart(2, '0').toUpperCase())}
     ${row('Cell map (0x0202)', cellMap.length ? cellMap.join(' ') : dash)}
     ${row('Probe map (0x0205)', probeMap.length ? probeMap.join(' ') : dash)}
@@ -1975,12 +1979,12 @@ function renderIdentity(id) {
 
 function renderComms(c) {
   $('id-comms').innerHTML = `<tbody>
-    ${row('Transport', c.transport || dash)}
+    ${row('Transport', esc(c.transport || dash))}
     ${row('Polls OK', c.polls_ok)}
     ${row('Polls error', c.polls_err)}
     ${row('Avg poll time', fmtNum(c.avg_poll_ms, 0, 'ms'))}
     ${row('Data age', c.age_s == null ? dash : fmtNum(c.age_s, 1, 's'))}
-    ${row('Last error', c.last_error || '<span class="badge ok">none</span>')}
+    ${row('Last error', c.last_error ? esc(c.last_error) : '<span class="badge ok">none</span>')}
   </tbody>`;
 }
 
