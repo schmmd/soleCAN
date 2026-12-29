@@ -791,6 +791,22 @@ code being asserted — SAE J1939 "2-bit status" convention (00 = off,
 01/10/11 = on at varying severity, dashboard renders any non-00 pair
 as the code on).
 
+**Two pairs tied to BMS alarm thresholds** (full L2 charge dual capture,
+2026-12-28, broadcast bus against the BMS diagnostic port):
+
+- **Code 109 "Battery over voltage"** — byte 2 = `0x04` (pair value `01`),
+  with byte 7 bit 0 (140), asserted within 1 s of the top cell reaching
+  4.151 V, the BMS's cell charge-overvoltage LVL 1 threshold. It cleared
+  3.4 s later when a charge-current step-down pulled the cell to 4.148 V,
+  and re-asserted when the cell reached 4.151 V again.
+- **Code 102 "Total voltage is too high"** — byte 0 = `0x10` (pair value
+  `01`) asserted 2–3 s after pack voltage reached 83.1 V, the BMS's
+  charge pack-overvoltage LVL 1 threshold (2 s delay).
+
+Both fired at LVL 1 with pair value `01`, which fits the pair carrying the
+BMS alarm level 1–3. TENTATIVE: no LVL 2 / 3 alarm has been seen on the
+bus. Threshold DIDs are in `bms/README.md`.
+
 ##### F108 byte 7 mapping
 
 | Bit | Mask | Code | Meaning                                       |
@@ -1121,8 +1137,9 @@ Observed flag-byte values and contexts:
 | 0x08 → 0x0C → 0x1C | Shutdown cascade after charging ends: output disconnects, then AC input drops, then the command stream stops |
 
 The 0x4000 DID mirrors FF50 `data[0..3]` at its bytes 5..8 during charging;
-0x4000 byte 9 is a separate unknown dynamic/status byte — see `bms/README.md`
-§`0x4000`.
+0x4000 bytes 9..12 are charging elapsed / remaining seconds, and its byte 24
+went `0x40` in step with the flags going `0x08` at end of charge (TENTATIVE
+as a re-encoded mirror of this byte) — see `bms/README.md` §`0x4000`.
 
 **Charge-current profile depends on AC source — CONFIRMED.** The OBC runs two
 distinct control laws depending on whether it's saturating the mains or the
@@ -1140,8 +1157,14 @@ BMS current limit:
   brochure's 3.3 kW rating; mains capacity (~5 kW) is no longer the
   binding constraint, so the BMS cap is.
 
-CC → CV transitions on L2: at SOC ≈ 94 % current steps 38.9 A → 19.9 A; at
-SOC ≈ 99 % it steps again to 9.9 A; the OBC then shuts down cleanly.
+CC → CV transitions on L2: at SOC ≈ 94 % current steps 38.9 A → 19.9 A;
+later it steps again to 9.9 A (seen at SOC ≈ 99 % in one charge and 97.5 %
+in another); the OBC then shuts down cleanly. In the 2026-12-28 full L2
+charge, read against the BMS diagnostic port, each step lined up with the
+top cell voltage rather than a fixed SOC: 39 → 20 A at 4.150 V (2 s before
+code 109 asserted), 20 → 10 A at 4.176 V, and termination at 4.180 V
+(SOC 98.3 %, which the BMS then snapped to 100.0 %). TENTATIVE that cell
+voltage is the trigger — one charge, and pack voltage and SOC rise with it.
 L1 ends with the same `18 → 9.9 → 0` taper before a `3 → 2 → 1 → 0`
 status-byte shutdown.
 
@@ -1171,18 +1194,23 @@ recurring PDU1 frame. Bytes 6..8 are 0xFF padding.
 | 3..4 | data[2..3] BE | **Max allowed charging current**, 0.1 A/bit  |
 | 5    | data[4] | **0x00 = charge enable, 0x01 = stop**              |
 
-Two steady command patterns observed:
+Steady command patterns observed:
 
 | Pattern          | Decode                  | Context                                        |
 |------------------|-------------------------|------------------------------------------------|
 | `03 4E 01 86 00` | 84.6 V / 39.0 A, enable | Default request whenever the BMS wants charge available |
+| `03 4E 00 C8 00` | 84.6 V / 20.0 A, enable | First taper plateau near full (held 29 min in a full L2 charge) |
+| `03 4E 00 64 00` | 84.6 V / 10.0 A, enable | Second taper plateau (held 16 min)             |
 | `00 00 00 00 01` | 0 V / 0 A, stop         | Plug present but BMS not requesting charge (near-full pack, post-charge) |
 
 The 39.0 A ceiling matches the BMS GUI's rated AC charge current
 exactly, and 84.6 V = 20 × 4.23 V/cell sits just above the 83 V
 charging-target voltage. When the request activates, the current
 command slews 0 → 39.0 A in 10.0 A steps rather than stepping directly
-— the same slew-limited style as the F107 limits ramp. Note the command
+— the same slew-limited style as the F107 limits ramp. The taper steps
+down are slewed too, 5.0 A per second (39 → 34 → 29 → 24 → 20 A, then
+20 → 15 → 10 A), and the charge ends 10 → 5 → 3 A, holding 3 A for 4 s
+before the stop frame. Note the command
 is an upper bound, not a setpoint: the L1 OBC is mains-power-limited
 and delivers only ~21 A against the 39 A allowance.
 
