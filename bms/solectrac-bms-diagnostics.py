@@ -219,6 +219,10 @@ class UdsError(Exception):
     pass
 
 
+class UdsNrc(UdsError):
+    """The BMS answered with a negative response: asking again won't help."""
+
+
 NRC_NAMES = {
     0x10: "GeneralReject",
     0x11: "ServiceNotSupported",
@@ -239,7 +243,7 @@ def read_did(tp: IsoTp, did: int) -> bytes:
     payload = tp.recv()
     if len(payload) >= 3 and payload[0] == 0x7F and payload[1] == 0x22:
         nrc = payload[2]
-        raise UdsError(f"NRC 0x{nrc:02X} {NRC_NAMES.get(nrc, '?')} on DID 0x{did:04X}")
+        raise UdsNrc(f"NRC 0x{nrc:02X} {NRC_NAMES.get(nrc, '?')} on DID 0x{did:04X}")
     if (
         len(payload) < 3
         or payload[0] != 0x62
@@ -1027,17 +1031,38 @@ def probe_once(transport, st: BmsState, lock: threading.Lock):
             st.probe[f"0x{did:04X}"] = val
 
 
-def read_static(transport, st: BmsState, lock: threading.Lock):
-    """Read every STATIC_POLLS DID once."""
-    for did, decoder in STATIC_POLLS:
+STATIC_TIMEOUT_TRIES = 5
+
+
+def read_static(transport, st: BmsState, lock: threading.Lock, pending: list) -> list:
+    """Try each pending (did, decoder, tries) once; return the ones still owed.
+
+    Called every cycle until the list is empty, so a block that isn't
+    available yet still lands — under --replay nothing has streamed in when
+    the poller starts. A DID the BMS rejects (NRC) is dropped at once; one
+    that times out is dropped after STATIC_TIMEOUT_TRIES, and a timeout ends
+    the pass so a silent DID costs at most one timeout per cycle.
+    """
+    still = []
+    for i, (did, decoder, tries) in enumerate(pending):
         try:
             data = transport.read_did(did)
-        except (IsoTpError, UdsError) as e:
+        except UdsNrc as e:
             with lock:
                 st.last_error = f"0x{did:04X}: {e}"
             continue
+        except UdsError:          # replay: not streamed in yet
+            still.append((did, decoder, tries))
+            continue
+        except IsoTpError as e:
+            with lock:
+                st.last_error = f"0x{did:04X}: {e}"
+            if tries + 1 < STATIC_TIMEOUT_TRIES:
+                still.append((did, decoder, tries + 1))
+            return still + pending[i + 1:]
         with lock:
             decoder(data, st)
+    return still
 
 
 def poll_once(transport, st: BmsState, lock: threading.Lock, jsonl=None):
@@ -1090,11 +1115,13 @@ def poller_thread(transport, st: BmsState, lock: threading.Lock,
         transport.drain()
         with lock:
             pass  # let any startup race settle
-        read_static(transport, st, lock)
+        pending = [(did, dec, 0) for did, dec in STATIC_POLLS]
         if probe:
             probe_once(transport, st, lock)
         next_t = time.monotonic()
         while not stop_event.is_set():
+            if pending:
+                pending = read_static(transport, st, lock, pending)
             poll_once(transport, st, lock, jsonl)
             next_t += period
             slack = next_t - time.monotonic()
