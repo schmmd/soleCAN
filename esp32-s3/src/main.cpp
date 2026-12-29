@@ -773,6 +773,8 @@ struct SdStream {
     uint64_t             part_bytes = 0;
     volatile uint16_t    part = 0;
     volatile uint32_t    dropped = 0;     // producer (core 1) owns this
+    uint8_t              buf[SD_WRITE_CHUNK_BYTES];  // writer's chunk buffer
+    size_t               held = 0;        // partial last line carried in buf
 };
 static SdStream g_sd_raw  = { "can_%02u.asc",    "raw_write",  "raw_open",  true,  SD_RAW_RING_BYTES };
 static SdStream g_sd_json = { "data_%02u.jsonl", "json_write", "json_open", false, SD_JSON_RING_BYTES };
@@ -963,8 +965,8 @@ static void sdFail(const char* op) {
 // sub-second recovery usually loses nothing.
 //
 // A stream whose file was open when the failure hit moves to a fresh part — its
-// on-card tail ends at the last fsync, possibly mid-line, so appending is
-// unsafe. A stream whose file was already closed (a part-roll open that failed)
+// on-card tail ends at the last fsync, possibly mid-line (the one place a part
+// can end on a torn line), so appending is unsafe. A stream whose file was already closed (a part-roll open that failed)
 // retries the same, never-created part number instead of skipping one.
 static void sdRecoverOrFail(const char* op) {
     if (g_sd_raw.file)  g_sd_raw.part = g_sd_raw.part + 1;
@@ -989,17 +991,31 @@ static void sdRecoverOrFail(const char* op) {
 // them, instead of the continuous 512-byte-at-a-time program cycle that
 // provoked mid-write card lockups. If a write fails, the chunk is still in buf
 // after the remount, so the retry re-lands it — no data lost.
-static bool sdDrainStream(SdStream& s, bool flush_due, uint8_t* buf) {
+//
+// Only whole lines reach the card: the ring hands out arbitrary slices, so the
+// partial line at the end of one is held at the front of buf for the next
+// drain. Every part roll, rename and recovery therefore starts its new file on
+// a line boundary, and each part parses on its own.
+static bool sdDrainStream(SdStream& s, bool flush_due) {
     if (!flush_due && xStreamBufferBytesAvailable(s.sb) < SD_WRITE_CHUNK_BYTES)
         return false;
-    size_t n = xStreamBufferReceive(s.sb, buf, SD_WRITE_CHUNK_BYTES, 0);
+    size_t n = xStreamBufferReceive(s.sb, s.buf + s.held,
+                                    SD_WRITE_CHUNK_BYTES - s.held, 0);
     if (!n) return false;
-    if (s.file.write(buf, n) != n) {
-        sdRecoverOrFail(s.write_op);
-        if (s.file.write(buf, n) != n) sdFail(s.write_op);
+    size_t total = s.held + n, cut = total;
+    while (cut && s.buf[cut - 1] != '\n') cut--;
+    if (!cut) {
+        if (total < SD_WRITE_CHUNK_BYTES) { s.held = total; return true; }
+        cut = total;   // a line longer than the buffer: write it split
     }
-    s.part_bytes += n;
-    sd_total_bytes += n;
+    if (s.file.write(s.buf, cut) != cut) {
+        sdRecoverOrFail(s.write_op);
+        if (s.file.write(s.buf, cut) != cut) sdFail(s.write_op);
+    }
+    s.part_bytes += cut;
+    sd_total_bytes += cut;
+    s.held = total - cut;
+    memmove(s.buf, s.buf + cut, s.held);
     return true;
 }
 
@@ -1038,7 +1054,6 @@ static void sdApplyRename() {
 }
 
 static void sdWriterTask(void*) {
-    static uint8_t buf[SD_WRITE_CHUNK_BYTES];   // static — doesn't fit the task stack
     uint32_t last_flush = millis();
     uint32_t last_free  = millis() - SD_FREE_CHECK_MS;   // check on first idle
 
@@ -1057,8 +1072,8 @@ static void sdWriterTask(void*) {
 
         xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
         if (g_sd_rename_pending) sdApplyRename();
-        bool did = sdDrainStream(g_sd_raw, flush_due, buf);
-        did     |= sdDrainStream(g_sd_json, flush_due, buf);
+        bool did = sdDrainStream(g_sd_raw, flush_due);
+        did     |= sdDrainStream(g_sd_json, flush_due);
         g_sd.kb_written = (uint32_t)(sd_total_bytes >> 10);
 
         sdRollIfDue(g_sd_raw);
