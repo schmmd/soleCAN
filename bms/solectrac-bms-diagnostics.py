@@ -177,6 +177,26 @@ class IsoTp:
         raise IsoTpError(f"unexpected PCI type {pt:#x}")
 
 
+_device_clock_offset: Optional[float] = None
+
+
+def host_stamp(msg: can.Message) -> None:
+    """Notifier listener: put device-clock RX timestamps on the host clock.
+
+    Some drivers (canalystii) stamp received frames with the adapter's own
+    counter, seconds since it powered up, while IsoTp stamps the requests it
+    logs with time.time(). Shift the device clock by a fixed offset, taken at
+    the first frame, so one capture has one timebase and the adapter's
+    inter-frame timing is kept. Host-stamped frames pass through unchanged.
+    List it ahead of the listeners that log.
+    """
+    global _device_clock_offset
+    if msg.timestamp < 1e9:             # not an epoch time
+        if _device_clock_offset is None:
+            _device_clock_offset = time.time() - msg.timestamp
+        msg.timestamp += _device_clock_offset
+
+
 # ---------------------------------------------------------------------------
 # ISO-TP reassembly for captures (same algorithm as util/uds_extract.py).
 # ---------------------------------------------------------------------------
@@ -1343,7 +1363,7 @@ def open_transport(args):
     if args.output:
         writer = can.ASCWriter(args.output)
         reader = can.BufferedReader()
-        notifier = can.Notifier(bus, [writer, reader])
+        notifier = can.Notifier(bus, [host_stamp, writer, reader])
         desc += f"  → {args.output}"
 
     return LiveTransport(bus, desc, reader=reader, writer=writer, notifier=notifier)
