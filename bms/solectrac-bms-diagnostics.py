@@ -442,6 +442,8 @@ class BmsState:
 
     # Counters
     rtc_s: Optional[int] = None             # 0x2801 bytes 0..3 — BMS RTC, s since 2000-01-01
+    rtc_offset_s: Optional[int] = None      # BMS RTC − host local clock (live only)
+    replay: bool = False                    # set at startup; a replayed RTC has no offset to "now"
     session_uptime_s: Optional[int] = None
     charge_time_s: Optional[int] = None
     discharge_time_s: Optional[int] = None
@@ -581,6 +583,7 @@ class BmsState:
                 "discharge_ah_session": _delta(self.discharge_ah, self.discharge_ah_base, 1),
                 "rtc_s": self.rtc_s,
                 "rtc": rtc_iso(self.rtc_s),
+                "rtc_offset_s": self.rtc_offset_s,
                 "session_uptime_s": self.session_uptime_s,
                 "charge_time_s": self.charge_time_s,
                 "discharge_time_s": self.discharge_time_s,
@@ -863,6 +866,9 @@ def decode_times(data: bytes, st: BmsState):
     if len(data) < 16:
         return
     st.rtc_s = _be_u32(data, 0)
+    if not st.replay:
+        # Both sides are naive local time: iBMS writes the PC's local clock.
+        st.rtc_offset_s = st.rtc_s - round((datetime.now() - RTC_EPOCH).total_seconds())
     st.session_uptime_s = _be_u32(data, 4)
     st.charge_time_s = _be_u32(data, 8)
     st.discharge_time_s = _be_u32(data, 12)
@@ -1650,6 +1656,8 @@ function renderOverview(s) {
     row('Discharge time (Σ)', fmtDur(p.discharge_time_s)),
     row('Cycle count', fmtInt(p.cycle_count)),
     row('BMS clock', p.rtc || dash),
+    row('BMS clock − host clock', p.rtc_offset_s == null ? dash
+        : (p.rtc_offset_s < 0 ? '−' : '+') + fmtDur(Math.abs(p.rtc_offset_s))),
     row('Heartbeat', p.heartbeat == null ? dash : '0x' + p.heartbeat.toString(16).padStart(2, '0').toUpperCase()),
   ].join('');
 
@@ -2073,6 +2081,7 @@ def main():
     transport = open_transport(args)
     state = BmsState()
     state.transport_desc = transport.describe()
+    state.replay = bool(args.replay)
     lock = threading.Lock()
     stop_event = threading.Event()
 
