@@ -7,7 +7,8 @@ READ-ONLY BY CONSTRUCTION
 -------------------------
 This tool transmits exactly three command codes: 0x11 (code version), 0xF1
 (open flash session) and 0xF2 (read one 16-byte flash block). Every byte
-written to the port passes through a single `_transmit()` choke-point that
+written to the port passes through the single `_transmit()` choke-point in
+solectrac-kelly-monitor.py (whose serial transport this tool reuses), which
 refuses any command outside ``ALLOWED_COMMANDS``, so the write, erase and
 burn commands (0xF3, 0xF4, 0xB1..0xB4) can never be sent and the stored
 configuration cannot be altered.
@@ -38,23 +39,24 @@ Kelly app's AC Calibration screens on this tractor. See kelly/README.md.
 """
 
 import argparse
+import importlib.util
 import json
+import pathlib
 import sys
 import time
 from dataclasses import dataclass
 
-try:
-    import serial
-    from serial.tools import list_ports
-except ImportError:
-    sys.exit("This tool needs pyserial:  pip install pyserial")
+# ETS framing, serial transport and the transmit choke-point live in the
+# monitor script; a hyphenated filename needs importlib rather than `import`.
+_spec = importlib.util.spec_from_file_location(
+    "kelly_monitor", pathlib.Path(__file__).with_name("solectrac-kelly-monitor.py"))
+kelly = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(kelly)
 
-
-# The controller transmits at its documented 19200 baud (see README "Actual
-# line rate"); matches the monitor and the RejsaCAN firmware.
-BAUD = 19200
-
-CMD_CODE_VERSION = 0x11
+serial = kelly.serial
+BAUD = kelly.BAUD
+KellyError = kelly.KellyError
+CMD_CODE_VERSION = kelly.CMD_CODE_VERSION
 CMD_FLASH_OPEN = 0xF1
 CMD_FLASH_READ = 0xF2
 
@@ -69,23 +71,10 @@ BLOCK_SIZE = 16
 BLOCK_COUNT = FLASH_SIZE // BLOCK_SIZE  # 32
 
 
-class KellyError(Exception):
-    """A read or framing failure talking to the controller."""
-
-
-class NotReadOnly(KellyError):
-    """A code path attempted to transmit a command outside the allowlist."""
-
-
-def checksum(frame: bytes) -> int:
-    return sum(frame) & 0xFF
-
-
-def build_tx(cmd: int, data: bytes = b"") -> bytes:
-    if len(data) > 16:
-        raise ValueError("ETS data payload is at most 16 bytes")
-    body = bytes([cmd, len(data)]) + data
-    return body + bytes([checksum(body)])
+kelly.FRAME_DESC.update({   # --debug labels for the flash commands
+    CMD_FLASH_OPEN: "open flash session",
+    CMD_FLASH_READ: "flash block read",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -242,81 +231,8 @@ def version_word(flash: bytes) -> int:
     return (flash[16] << 8) | flash[17]
 
 
-class KellyConfigDumper:
-
-    def __init__(self, port: str, baud: int = BAUD, read_timeout: float = 0.6,
-                 debug: bool = False):
-        self.port = port
-        self.baud = baud
-        self.read_timeout = read_timeout
-        self.debug = debug
-        self.ser = self._open()
-
-    def _open(self) -> "serial.Serial":
-        return serial.Serial(
-            port=self.port,
-            baudrate=self.baud,
-            bytesize=serial.EIGHTBITS,
-            parity=serial.PARITY_NONE,
-            stopbits=serial.STOPBITS_ONE,
-            timeout=0.15,
-        )
-
-    def close(self) -> None:
-        self.ser.close()
-
-    def _transmit(self, cmd: int, data: bytes = b"") -> None:
-        # The one place bytes leave for the controller. This guard is what
-        # keeps the tool read-only: a write/erase/burn command can never
-        # reach here.
-        if cmd not in ALLOWED_COMMANDS:
-            raise NotReadOnly(f"refusing to transmit non-read-only command 0x{cmd:02X}")
-        frame = build_tx(cmd, data)
-        if self.debug:
-            print(f"    TX {frame.hex(' ')}", file=sys.stderr)
-        self.ser.reset_input_buffer()
-        self.ser.write(frame)
-        self.ser.flush()
-
-    def _read_response(self, expected_cmd: int) -> bytes:
-        # Resync on the echoed command byte, then read LEN + DATA + CHECKSUM
-        # and validate. Bad/garbage frames are skipped until the deadline.
-        deadline = time.monotonic() + self.read_timeout
-        seen = bytearray()  # everything read this call, for --debug diagnosis
-        while time.monotonic() < deadline:
-            first = self.ser.read(1)
-            if not first:
-                continue
-            seen += first
-            if first[0] != expected_cmd:
-                continue
-            length_byte = self.ser.read(1)
-            if not length_byte:
-                continue
-            seen += length_byte
-            length = length_byte[0]
-            rest = self.ser.read(length + 1)
-            seen += rest
-            if len(rest) < length + 1:
-                continue
-            data, rx_checksum = rest[:length], rest[length]
-            frame = bytes([expected_cmd, length]) + data
-            if checksum(frame) == rx_checksum:
-                return data
-        if self.debug:
-            got = bytes(seen).hex(" ") if seen else "(nothing)"
-            print(f"    RX no valid 0x{expected_cmd:02X} frame; saw: {got}",
-                  file=sys.stderr)
-        raise KellyError(f"no valid response to command 0x{expected_cmd:02X}")
-
-    def _query(self, cmd: int, data: bytes = b"") -> bytes:
-        self._transmit(cmd, data)
-        return self._read_response(cmd)
-
-    def code_version(self) -> str:
-        """Best-effort firmware/code-version string."""
-        data = self._query(CMD_CODE_VERSION)
-        return " ".join(f"{x:02X}" for x in data)
+class KellyConfigDumper(kelly.KellyReader):
+    ALLOWED = ALLOWED_COMMANDS
 
     def open_flash(self) -> None:
         """Open the flash session. Required before block reads; there is no
@@ -421,16 +337,6 @@ def load_flash_hex(text: str) -> bytes:
     return flash
 
 
-def list_serial_ports() -> None:
-    ports = list(list_ports.comports())
-    if not ports:
-        print("No serial ports found.", file=sys.stderr)
-        return
-    print("Available serial ports:", file=sys.stderr)
-    for p in ports:
-        print(f"  {p.device}  {p.description}", file=sys.stderr)
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Read-only dump of the Solectrac Kelly KLS e-hydraulic "
@@ -464,8 +370,9 @@ def main() -> int:
     parser.add_argument("--raw", action="store_true",
                         help="also print a hexdump of the 512 bytes")
     parser.add_argument("--debug", action="store_true",
-                        help="log every TX frame and the raw bytes seen for "
-                        "each reply (for diagnosing a silent controller)")
+                        help="dump raw line traffic to stderr: each query, "
+                        "each reply frame, and any bytes skipped while "
+                        "resyncing (for diagnosing a silent controller)")
     args = parser.parse_args()
 
     if args.from_file or args.from_string:
@@ -489,7 +396,7 @@ def main() -> int:
         return 0
 
     if not args.port:
-        list_serial_ports()
+        kelly.list_serial_ports()
         print("\nSpecify a port with --port.", file=sys.stderr)
         return 2
 

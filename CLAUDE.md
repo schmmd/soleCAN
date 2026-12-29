@@ -44,9 +44,8 @@ presentation in the consumer.
   `signals.csv` → `frames.csv` so any value traces back to its source bytes.
 - `solecan-stream.py` — live/replayed `rich` TUI dashboard. Also serves the
   decoded JSON over HTTP. Decodes the same frames as the analyzer.
-- `util/` — bus injection probes (`mc_inject.py`, `solectrac-inject-f108.py`)
-  that transmit modified frames to map how the cluster renders codes. These
-  actively write to the bus.
+- `util/` — bus injection probe (`inject.py`) that transmits modified frames
+  to map how the cluster renders codes. It actively writes to the bus.
 
 ### BMS diagnostic tool (`bms/`)
 - `solectrac-bms-diagnostics.py` — polls UDS DIDs in a background thread and
@@ -68,6 +67,10 @@ presentation in the consumer.
   transmit choke-point allows only the monitor/version query commands, so it
   cannot write controller config. Connector pinout, wire protocol, and field
   map are in `kelly/README.md`.
+- `solectrac-kelly-dump-config.py` — read-only dump and decode of the
+  controller's 512-byte flash config. Imports the ETS transport and transmit
+  choke-point from the monitor script, with its own allowlist (version query,
+  flash-session open, block read).
 
 ### Embedded firmware (`esp32-s3/`)
 ESP32-S3 firmware that re-implements the main-bus J1939 decode in C++ and
@@ -106,8 +109,8 @@ source isn't present in the build context.
 
 ### Python tooling
 `pyproject.toml` (managed with `uv`) is the dependency set: `python-can`,
-`pyserial`, and `rich` for the analyzer and stream TUI, plus optional extras
-for BLE (`bless`) and the Canalyst-II interface.
+`pyserial`, and `rich` for the analyzer and stream TUI, plus an optional extra
+for the Canalyst-II interface.
 
 ```bash
 # Offline decode of captures -> CSVs in OUTDIR

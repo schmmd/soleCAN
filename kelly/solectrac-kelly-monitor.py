@@ -201,6 +201,10 @@ class Monitor:
 
 
 class KellyReader:
+    # Command codes _transmit() will send. solectrac-kelly-dump-config.py
+    # subclasses this with its own (also read-only) flash-read allowlist.
+    ALLOWED = READ_ONLY_COMMANDS
+
     def __init__(self, port: str, baud: int = BAUD, read_timeout: float = 0.6,
                  debug: bool = False):
         self.port = port
@@ -247,7 +251,7 @@ class KellyReader:
     def _transmit(self, cmd: int, data: bytes = b"") -> None:
         # The one place bytes leave for the controller. This guard is what makes
         # the tool read-only: a write/erase/burn command can never reach here.
-        if cmd not in READ_ONLY_COMMANDS:
+        if cmd not in self.ALLOWED:
             raise NotReadOnly(f"refusing to transmit non-read-only command 0x{cmd:02X}")
         frame = build_tx(cmd, data)
         self._dbg_frame("tx", frame, b"")
@@ -301,6 +305,9 @@ class KellyReader:
             self._dbg_frame("BAD", frame, skipped,
                             f"checksum {rx_checksum:02X}!={want:02X}")
             skipped.clear()
+        if self.debug:
+            print(f"  none {skipped.hex() or '(nothing received)'}",
+                  file=sys.stderr, flush=True)
         raise KellyError(f"no valid response to command 0x{expected_cmd:02X}")
 
     def _query(self, cmd: int, data: bytes = b"") -> bytes:
