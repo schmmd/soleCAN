@@ -46,6 +46,12 @@ signing config that isn't checked in. The APKs attached to
 [GitHub Releases](https://github.com/schmmd/soleCAN/releases) are this same debug-signed build, so
 sideloading one needs no build and no keystore.
 
+Every build is signed with the checked-in `debug.keystore` (the standard,
+public debug credentials), and tagged builds take their `versionCode` from the
+tag (`v2.4.0` -> `20400`), so a newer APK installs over an older one. APKs
+from before this key was added were signed with throwaway keys and must be
+uninstalled once first.
+
 The git SHA is appended to `versionName` (e.g. `1.0+a1b2c3d`) and exposed
 as `BuildConfig.GIT_SHA`. Native `./gradlew` builds resolve it from the
 working tree automatically; omit the build-arg to ship `unknown`.
