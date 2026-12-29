@@ -2289,6 +2289,14 @@ static inline bool usbTextAllowed() {
     return g_usb_mode != USB_KELLY && !slcan_open && !g_usb_sd_stream;
 }
 
+// The one place the USB role changes. An SLCAN session ends with the mode: a
+// client that died without sending `C` would otherwise leave slcan_open set,
+// and frames would keep streaming into the log or the Kelly bridge.
+static void setUsbMode(UsbMode m) {
+    g_usb_mode = m;
+    slcan_open = false;
+}
+
 // Append one formatted line to the ring, and echo it to USB when allowed.
 void logLine(const char* fmt, ...) {
     char buf[192];
@@ -2709,7 +2717,7 @@ void handleUsbPost() {
         server.send(400, "text/plain", "unknown or unavailable mode\r\n");
         return;
     }
-    g_usb_mode = m;
+    setUsbMode(m);
     server.sendHeader("Location", "/usb");
     server.send(303, "text/plain", "");
 }
@@ -3191,7 +3199,7 @@ static bool tryModeCommand(const char* line) {
     name[n] = '\0';
     UsbMode m;
     if (usbModeFromName(String(name), m)) {
-        g_usb_mode = m;
+        setUsbMode(m);
         Serial.printf("usb mode -> %s\r\n", usbModeName(m));
     } else {
         Serial.printf("usb mode: unknown '%s'\r\n", name);
