@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -63,6 +64,7 @@ class BleClient(
     private val rxBuffer = FrameBuffer()
     private var reconnectAttempts = 0
     private var wantConnected = false
+    private var lastScanStartMs = -MIN_SCAN_INTERVAL_MS
 
     fun start() {
         wantConnected = true
@@ -98,6 +100,17 @@ class BleClient(
             return
         }
         stopScanInternal()
+
+        // Android allows 5 scan starts per 30 s; past that a scan silently
+        // returns nothing (or fails with code 6 on API 30+). Reconnect backoff
+        // and Scan taps can easily exceed it, so space the starts out.
+        val wait = lastScanStartMs + MIN_SCAN_INTERVAL_MS - SystemClock.elapsedRealtime()
+        if (wait > 0) {
+            notifyState(State.SCANNING, "Scanning for tractor…")
+            handler.postDelayed(delayedScan, wait)
+            return
+        }
+        lastScanStartMs = SystemClock.elapsedRealtime()
 
         val filter = ScanFilter.Builder()
             .setServiceUuid(ParcelUuid(NUS_SVC))
@@ -148,8 +161,11 @@ class BleClient(
         }
     }
 
+    private val delayedScan = Runnable { if (wantConnected) beginScan() }
+
     private fun stopScanInternal() {
         handler.removeCallbacks(scanTimeout)
+        handler.removeCallbacks(delayedScan)
         scanCallback?.let { cb ->
             try { adapter?.bluetoothLeScanner?.stopScan(cb) } catch (_: Throwable) {}
         }
@@ -338,6 +354,8 @@ class BleClient(
     companion object {
         private const val TAG = "BleClient"
         private const val SETUP_TIMEOUT_MS = 15_000L
+        // 30 s / 5 starts = 6 s; a little over to stay clear of the limit.
+        private const val MIN_SCAN_INTERVAL_MS = 7_000L
         // Firmware BLE_CHUNK_BYTES (180) + 3-byte ATT notification header.
         private const val MIN_MTU = 183
         val NUS_SVC: UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
