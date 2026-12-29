@@ -825,7 +825,9 @@ static const char* sdBasename(const char* name) {
 // index (next session number = highest + 1, monotonic per card, survives
 // reaping and card swaps with no counter file) and the lowest index excluding
 // the active session (the reaper's victim). 0 / UINT32_MAX when none exist.
-static void sdScanSessions(uint32_t& lowest_other, uint32_t& highest) {
+// `above` restricts the victim to indexes past one the reaper couldn't delete.
+static void sdScanSessions(uint32_t& lowest_other, uint32_t& highest,
+                           uint32_t above = 0) {
     lowest_other = UINT32_MAX;
     highest = 0;
     File root = SD.open("/");
@@ -834,7 +836,7 @@ static void sdScanSessions(uint32_t& lowest_other, uint32_t& highest) {
         uint32_t n;
         if (e.isDirectory() && sessionParse(sdBasename(e.name()), n)) {
             if (n > highest) highest = n;
-            if (n < lowest_other && n != g_sd.session &&
+            if (n < lowest_other && n > above && n != g_sd.session &&
                 n != g_sd_http_stream_session) lowest_other = n;
         }
         e.close();
@@ -912,15 +914,20 @@ static bool sdResolveDir(uint32_t session, char* out, size_t cap) {
     return found;
 }
 
-// Reap the oldest session dir, never the active one. Returns false when there's
-// nothing else to delete.
+// Reap the oldest session dir, never the active one. A session that won't
+// delete (a subdirectory or read-only file someone put there on a PC) is
+// stepped over for the next oldest, so one stuck dir can't stop reaping and let
+// the card fill. Returns false when nothing could be deleted.
 static bool sdReapOldest() {
-    uint32_t oldest, highest;
-    sdScanSessions(oldest, highest);
-    if (oldest == UINT32_MAX) return false;
-    char path[24];
-    if (!sdResolveDir(oldest, path, sizeof path)) return false;
-    return sdRemoveSessionDir(path);
+    for (uint32_t above = 0;;) {
+        uint32_t oldest, highest;
+        sdScanSessions(oldest, highest, above);
+        if (oldest == UINT32_MAX) return false;
+        char path[24];
+        if (sdResolveDir(oldest, path, sizeof path) && sdRemoveSessionDir(path))
+            return true;
+        above = oldest;
+    }
 }
 
 // Refresh free-space figure and reap oldest sessions until we're back above the
