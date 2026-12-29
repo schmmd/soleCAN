@@ -52,6 +52,12 @@ presentation in the consumer.
 - `solectrac-bms-diagnostics.py` — polls UDS DIDs in a background thread and
   serves a localhost dashboard. Independent of the main-bus tools and the proto
   module; its DID map is in `bms/README.md`.
+- `solectrac-bms-export.py` — reads the BMS's onboard history log (UDS
+  RequestUpload from its NAND) and writes the same XLSX as the vendor iBMS
+  tool's History export; `--replay` decodes a capture offline. Imports the
+  ISO-TP transport from the diagnostics script. A live run resets the BMS
+  twice (as iBMS does). Record formats are in `bms/README.md` ("History
+  export").
 
 ### Kelly e-hydraulic serial monitor (`kelly/`)
 - `solectrac-kelly-monitor.py` — read-only monitor for the e-hydraulic **Kelly
@@ -116,6 +122,9 @@ python3 solecan-stream.py --replay session.log
 
 # BMS UDS diagnostics dashboard
 python3 bms/solectrac-bms-diagnostics.py
+
+# BMS history log -> XLSX (live, or --replay a capture of an export)
+python3 bms/solectrac-bms-export.py --interface slcan --channel /dev/cu.usbmodem101 --days 1
 ```
 
 ### Firmware (`esp32-s3/`)

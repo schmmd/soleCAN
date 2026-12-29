@@ -56,10 +56,12 @@ directly, but the bus is shared with the OBD-II side at 250 kbit/s
 | SID    | Service                 | Observed use                                  |
 |--------|-------------------------|-----------------------------------------------|
 | `0x10` | DiagnosticSessionControl | Enter extended session (`10 03`) before unlock |
+| `0x11` | ECUReset                | `11 61` before a history read, `11 01` after — see "History export" |
 | `0x22` | ReadDataByIdentifier    | All live-data and identity reads              |
 | `0x27` | SecurityAccess          | Level 1 unlock (`27 01` seed, `27 02` key)    |
 | `0x2E` | WriteDataByIdentifier   | `2E 28 01 <u32>` — iBMS sets the BMS RTC on connect |
 | `0x31` | RoutineControl          | Six `0xF009`–`0xF011` routines, polled by the iBMS force-control page |
+| `0x35` / `0x36` | RequestUpload / TransferData | History log read from NAND — see "History export" |
 | `0x34` / `0x36` / `0x37` | RequestDownload / TransferData / TransferExit | Bootstrap 1528 B write to `0x00003A00`, purpose UNKNOWN |
 
 DID notation: `0xXXXX` everywhere. Wire format is the standard UDS form:
@@ -688,6 +690,104 @@ of these blocks are static, so a byte-level diff between two packs is
 still meaningful. Silent DIDs cost a 1.5 s timeout each, so expect a few
 minutes on a live bus. Under `--replay` only DIDs present in the capture
 before the probe runs will answer.
+
+## History export
+
+`solectrac-bms-export.py` reads the BMS's onboard history log and writes the
+same ten-sheet XLSX as the iBMS tool's History → Export.
+
+```bash
+# last 24 h, live (writes to the bus and resets the BMS twice — see below)
+python3 bms/solectrac-bms-export.py --interface slcan --channel /dev/cu.usbmodemXXXX --days 1 -o export.xlsx
+# decode the pages inside a capture of any export session, no bus needed
+python3 bms/solectrac-bms-export.py --replay ibms-history.asc -o export.xlsx
+```
+
+Everything below was derived from one capture of an iBMS export plus the
+XLSX it produced, then cross-validated: decoding the captured pages
+reproduces every row of the iBMS file cell-for-cell (2,170 common
+timestamps × 10 sheets, 0 differing), and a live export with the script
+matched the same file for the overlapping day.
+
+Differences from the iBMS file: timestamps are zero-padded
+(`2026/12/06`, iBMS writes `2026/12/6`); the reference iBMS file lacks the first
+record of most types in the range, which the script keeps; and iBMS silently discards
+pages whose transfer timed out ("exception data was discarded"), where
+the script retries them.
+
+### Wire sequence (CONFIRMED)
+
+```
+1.  11 61                          → 51 61        ECUReset, vendor type 0x61; BMS reboots, tool waits 3 s
+2.  10 03, 27 01 / 27 02                          unlock as usual; 27 01 answers NRC 0x37 for ~3 s after the reset
+3.  35 00 24 <addr u32> <len u16>  → 75 20 02 00  RequestUpload; max block 0x200
+4.  36 <seq>                       → 76 <seq> <≤512 B>   repeat seq = 1.. until <len> bytes received
+5.  (repeat 3–4 per read; no 0x37 TransferExit)
+6.  11 01                          → 51 01        hard reset back to normal operation
+```
+
+The BMS keeps answering `0x22` reads and keeps logging while in this
+state. Whether `11 61` is *required* for `0x35` to be accepted has not
+been tested (UNKNOWN) — the script simply does what iBMS does. Each reset
+is a real reboot: it starts a new logging segment and a new `Device info`
+row.
+
+The BMS abandons a multi-frame reply if the tester's ISO-TP flow-control
+frame arrives more than ~30 ms after its first frame (0 of 7,294 replies
+failed under 30 ms; 17 of 24 failed above). On a slow host this shows up
+as transfer timeouts — the cause of the iBMS "Timeout … bad blocks"
+message, not flash damage.
+
+### Flash layout (CONFIRMED)
+
+The log lives on the W25N01G SPI NAND, addressed as
+`0x08000000 + page × 2112` (2048 data bytes + 64 spare per page, 64 pages
+per block, 1024 blocks). It is a ring written in physical block order.
+
+- Every block starts with a 4-byte BE timestamp header. iBMS reads all
+  1024 headers (4-byte uploads) to index the ring, then reads whole blocks
+  of 2048-byte pages for the requested date range. A block that was never
+  written reads `FF FF FF FF`; block 0 is not history (its header decodes
+  to year 2135).
+- The last byte of every 512 (offsets 511, 1023, 1535, 2047 of each page)
+  is an `0xFF` filler, not stream data.
+- With the block headers and fillers removed, the record stream runs
+  continuously across page and block boundaries. Runs of `0xFF` (flash
+  left unwritten at power-down) separate logging sessions.
+
+Timestamps are seconds since 2000-01-01 on the BMS's local RTC. The RTC
+was ~1 h ahead of wall time on this pack and stepped back 34 min between
+two sessions, so order records by position in the ring, not by time.
+
+### Record format (CONFIRMED unless noted)
+
+```
+FE FE | len u16 | timestamp u32 | type u16 | payload[len]      (all big-endian)
+```
+
+`type` is the UDAN message ID that names the sheet. Telemetry types are
+written every 5 s while awake on KL15; a key-off OBC-wake session logged
+every 1 s (one observation, TENTATIVE).
+
+| Type   | Len | Payload |
+|--------|-----|---------|
+| `0x08` | 51  | subsys count u8, subsys id u8, pack V u16 ×0.1, current i16 ×0.1 A (− = discharge), cell count u16, start index u16 (1-based; iBMS shows −1), cells-in-frame u8, cell mV u16 × n |
+| `0x09` | 11  | subsys count u8, subsys id u8, probe count u16, temp u8 − 40 °C × n |
+| `0x06` | 14  | max-V (subsys u8, cell u8, mV u16), min-V (same), max-T (subsys u8, probe u8, u8 − 40), min-T (same) |
+| `0x87` | 2+2n | alarm count u16, then per alarm: id u8 (0-based column index in the sheet, e.g. `0x23` = `LowSupplyPwr`), level u8 |
+| `0x89` | 22  | twice (charge, discharge): type u8 (`1` = AH), unit u16 ×0.01, this-time u32, accumulated u32 |
+| `0x95` | 10  | sub-length u16, accumulated charge s u32, accumulated discharge s u32 |
+| `0x93` | 54  | sub-length u16, heartbeat u8, supply mV u16, reset source u8, shown SOC u16 ×0.1, real SOC u16 ×0.1, integral ratio u16, SOH u16 ×0.1, 3× insulation kΩ u16, system state u8, wake-up mask u8 (same bits as DID `0x0F50`), Acc V / HVBPOS / HV1–HV5 u16 ×0.1 (`FFFF` = Invalid), DI1 DI2 SW1 SW2 u8, 9 fault bytes (`FF` = NoFault), empty-cal u8, full-cal u8, relay count u8, relay state u8 × 2 |
+| `0x94` | 30  | sub-length u16, charger conn u8, elapsed s u16, req V u16 ×0.1, req A u16 ×0.1, out V u16 ×0.1, out A u16 ×0.1, bytes 13–17 fault status + S2 state (TENTATIVE split: u32 + u8), CC Ω u16, CC2 Ω u16, bytes 22–26 CP freq / CP duty / lock state (TENTATIVE split: u16 + u16 + u8), 3× port temp u8 − 40 (`FF` = Invalid) |
+| `0x92` | 114 | sub-length u16, releaseName char[30], SCID char[40], custom-info ver u16, FW zone u8, up time u32 (reads 10010 where iBMS shows 10 — ms, TENTATIVE), mode u8, charging cycles u16, FWID char[16], BurnID char[16] |
+| `0x82` | 70  | VIN char[16], device count u16, then twice: HWID byte[16], FW version char[10] |
+
+Enum values seen so far: reset source `1` = Powered On; system state
+`2` = Discharging, `3` = Charging; charger conn `2` = AC Chg; S2 `0` =
+Open; lock `0` = Unlocked; relay `1` = Close; calibration `0` = Not
+Triggered; mode `6` = Calibrating. Other values are UNKNOWN and the script
+writes them as raw numbers. Sheet columns with no backing bytes (`HALL …`,
+`SOC … count`, `P- VOL` …) are constants iBMS fills in.
 
 ## Polling patterns
 
