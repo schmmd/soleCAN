@@ -14,13 +14,17 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -75,13 +79,34 @@ class BleClient(
     private var bestCandidate: ScanResult? = null
     private var gotData = false
 
+    // Not every Android version delivers a GATT disconnect when the adapter is
+    // switched off, so watch the adapter itself. Delivered on the main thread.
+    private val adapterReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, intent: Intent) {
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_OFF -> {
+                    handler.removeCallbacks(reconnectRunnable)
+                    stopScanInternal()
+                    closeGatt()
+                    notifyState(State.BT_OFF, "Bluetooth is off")
+                }
+                BluetoothAdapter.STATE_ON -> if (wantConnected && gatt == null) beginScan()
+            }
+        }
+    }
+
     fun start() {
         wantConnected = true
+        ContextCompat.registerReceiver(
+            context, adapterReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         beginScan()
     }
 
     fun stop() {
         wantConnected = false
+        try { context.unregisterReceiver(adapterReceiver) } catch (_: IllegalArgumentException) {}
         handler.removeCallbacks(reconnectRunnable)
         stopScanInternal()
         closeGatt()
@@ -105,10 +130,14 @@ class BleClient(
         // invalidate the cached reference, leading to silent scan failures.
         val s = adapter?.bluetoothLeScanner
         if (adapter?.isEnabled != true || s == null) {
-            wantConnected = false
+            // wantConnected stays set: adapterReceiver resumes when BT comes on.
             notifyState(State.BT_OFF, "Bluetooth is off")
             return
         }
+        // A scan already running is as good as a new one, and restarting it
+        // would only run into the spacing below (e.g. the enable-Bluetooth
+        // prompt and adapterReceiver both asking at once).
+        if (scanCallback != null) return
         stopScanInternal()
 
         // Android allows 5 scan starts per 30 s; past that a scan silently
