@@ -47,6 +47,13 @@ fun gitVersion(): String {
 }
 val gitVersionValue = gitVersion()
 
+// Monotonic versionCode from a vMAJOR.MINOR.PATCH release tag (v2.4.0 -> 20400)
+// so each release installs over the last. Untagged dev builds stay at 1.
+val versionCodeValue = Regex("""v?(\d+)\.(\d+)\.(\d+)""").matchEntire(gitVersionValue)
+    ?.destructured?.let { (major, minor, patch) ->
+        major.toInt() * 10000 + minor.toInt() * 100 + patch.toInt()
+    } ?: 1
+
 android {
     namespace = "com.schmitztech.solectrac.dashboard"
     compileSdk = 34
@@ -55,10 +62,23 @@ android {
         applicationId = "com.schmitztech.solectrac.dashboard"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
+        versionCode = versionCodeValue
         versionName = if (gitVersionValue.isNotEmpty()) gitVersionValue else "1.0+$gitShaValue"
         buildConfigField("String", "GIT_SHA", "\"$gitShaValue\"")
         buildConfigField("String", "GIT_VERSION", "\"$gitVersionValue\"")
+    }
+
+    // Checked-in debug key (standard debug credentials) instead of the one
+    // Gradle generates per machine: every build — Docker, CI release, native —
+    // is then signed alike, so a new APK installs over an old one. It is public
+    // and proves nothing about who built an APK; it only keeps upgrades working.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = rootProject.file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {
