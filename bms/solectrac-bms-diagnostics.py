@@ -554,6 +554,7 @@ class BmsState:
     polls_err: int = 0
     last_error: str = ""
     last_update_s: float = 0.0
+    poll_period_s: float = 1.0     # set at startup; the dashboard's staleness yardstick
     poll_durations_ms: deque = field(default_factory=lambda: deque(maxlen=10))
 
     # Transport label, set once at startup (used by the /state endpoint).
@@ -648,6 +649,7 @@ class BmsState:
                 "last_error": self.last_error,
                 "avg_poll_ms": avg_ms,
                 "age_s": age_s,
+                "period_s": self.poll_period_s,
             },
         }
 
@@ -1984,7 +1986,6 @@ function renderComms(c) {
 
 // ---- Polling ------------------------------------------------------------
 
-let lastOk = 0;
 async function refresh() {
   try {
     const r = await fetch('/state', { cache: 'no-store' });
@@ -1998,9 +1999,14 @@ async function refresh() {
     renderChargePort(s.charge_port);
     renderIdentity(s.identity);
     renderComms(s.comms);
-    lastOk = Date.now();
-    $('conn').textContent = `connected · ${s.comms.transport}`;
-    $('conn').className = 'conn ok';
+    // A good fetch only proves this script is up. The BMS is live only if
+    // a poll cycle finished recently.
+    const c = s.comms;
+    const stale = c.age_s == null || c.age_s > Math.max(5, 3 * c.period_s);
+    $('conn').textContent = !stale ? `connected · ${c.transport}`
+      : (c.age_s == null ? 'no BMS data yet' : `no BMS data for ${fmtDur(c.age_s)}`)
+        + (c.last_error ? ` · ${c.last_error}` : '');
+    $('conn').className = stale ? 'conn err' : 'conn ok';
   } catch (e) {
     $('conn').textContent = `error: ${e.message}`;
     $('conn').className = 'conn err';
@@ -2115,7 +2121,7 @@ def main():
     lock = threading.Lock()
     stop_event = threading.Event()
 
-    period = 1.0 / args.rate
+    period = state.poll_period_s = 1.0 / args.rate
     jsonl = open(args.jsonl, "a") if args.jsonl else None
     poller = threading.Thread(
         target=poller_thread,
