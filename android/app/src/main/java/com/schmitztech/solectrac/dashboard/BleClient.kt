@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -72,20 +73,14 @@ class BleClient(
         wantConnected = false
         handler.removeCallbacks(reconnectRunnable)
         stopScanInternal()
-        gatt?.disconnect()
-        gatt?.close()
-        gatt = null
-        rxBuffer.reset()
+        closeGatt()
         notifyState(State.IDLE, "Stopped")
     }
 
     /** User-triggered: cancel any in-flight connection and start a fresh scan. */
     fun rescan() {
         handler.removeCallbacks(reconnectRunnable)
-        gatt?.disconnect()
-        gatt?.close()
-        gatt = null
-        rxBuffer.reset()
+        closeGatt()
         reconnectAttempts = 0
         wantConnected = true
         beginScan()
@@ -166,6 +161,29 @@ class BleClient(
     private fun connectTo(device: BluetoothDevice) {
         notifyState(State.CONNECTING, "Connecting to ${device.address}")
         gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        handler.postDelayed(setupTimeout, SETUP_TIMEOUT_MS)
+    }
+
+    // A GATT setup step whose callback never arrives (busy stack, peripheral
+    // that stops answering) would otherwise leave us in CONNECTING forever.
+    private val setupTimeout = Runnable {
+        if (gatt != null) dropAndRetry("Connection timed out")
+    }
+
+    private fun closeGatt() {
+        handler.removeCallbacks(setupTimeout)
+        gatt?.disconnect()
+        gatt?.close()
+        gatt = null
+        rxBuffer.reset()
+    }
+
+    /** Tears down the current connection and lets the backoff path retry. */
+    private fun dropAndRetry(detail: String) {
+        Log.w(TAG, detail)
+        closeGatt()
+        listener.onStateChange(State.DISCONNECTED, detail)
+        if (wantConnected) scheduleReconnect()
     }
 
     /**
@@ -182,19 +200,10 @@ class BleClient(
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> onMain(g) {
                     listener.onStateChange(State.CONNECTING, "Negotiating MTU")
-                    g.requestMtu(517)
+                    if (!g.requestMtu(517)) dropAndRetry("MTU request failed")
                 }
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    g.close()
-                    onMain(g) {
-                        gatt = null
-                        rxBuffer.reset()
-                        listener.onStateChange(
-                            State.DISCONNECTED, "Disconnected (status $status)"
-                        )
-                        if (wantConnected) scheduleReconnect()
-                    }
-                }
+                BluetoothProfile.STATE_DISCONNECTED ->
+                    onMain(g) { dropAndRetry("Disconnected (status $status)") }
             }
         }
 
@@ -202,36 +211,35 @@ class BleClient(
             // Proceed regardless of status: a failed negotiation just leaves the
             // default 23-byte MTU, and frame reassembly copes with any chunk size.
             Log.i(TAG, "MTU=$mtu status=$status")
-            g.discoverServices()
+            if (!g.discoverServices()) dropAndRetry("Service discovery failed to start")
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = onMain(g) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                listener.onStateChange(State.ERROR, "Service discovery failed ($status)")
-                g.disconnect()
+                dropAndRetry("Service discovery failed ($status)")
                 return@onMain
             }
             val tx = g.getService(NUS_SVC)?.getCharacteristic(NUS_TX)
             if (tx == null) {
-                listener.onStateChange(State.ERROR, "NUS service not found")
-                g.disconnect()
+                dropAndRetry("NUS service not found")
                 return@onMain
             }
             val cccd = tx.getDescriptor(CCCD_UUID)
             if (cccd == null) {
-                listener.onStateChange(State.ERROR, "CCCD descriptor missing")
-                g.disconnect()
+                dropAndRetry("CCCD descriptor missing")
                 return@onMain
             }
-            g.setCharacteristicNotification(tx, true)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-            } else {
-                @Suppress("DEPRECATION")
-                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                @Suppress("DEPRECATION")
-                g.writeDescriptor(cccd)
-            }
+            val subscribed = g.setCharacteristicNotification(tx, true) &&
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                        BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    @Suppress("DEPRECATION")
+                    g.writeDescriptor(cccd)
+                }
+            if (!subscribed) dropAndRetry("Notify subscribe failed to start")
         }
 
         override fun onDescriptorWrite(
@@ -242,10 +250,10 @@ class BleClient(
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     // Without notifications the connection is useless; drop it and
                     // let the reconnect path retry from a fresh scan.
-                    listener.onStateChange(State.ERROR, "Notify subscribe failed ($status)")
-                    g.disconnect()
+                    dropAndRetry("Notify subscribe failed ($status)")
                     return@onMain
                 }
+                handler.removeCallbacks(setupTimeout)
                 reconnectAttempts = 0
                 listener.onStateChange(State.CONNECTED, "Connected")
             }
@@ -324,6 +332,7 @@ class BleClient(
 
     companion object {
         private const val TAG = "BleClient"
+        private const val SETUP_TIMEOUT_MS = 15_000L
         val NUS_SVC: UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
         val NUS_TX:  UUID = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
