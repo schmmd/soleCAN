@@ -163,7 +163,7 @@ for the same physical probe.
 | 4..5   | BE u16  | HV1 / Pack voltage × 10 (V)          | `0x0311` = 78.5 V |
 | 6..7   | BE i16  | Signed pack current × 10 (A). **Positive = charging into pack, negative = discharging** — opposite sign convention from J1939 `F100F3` data[2..3] | `0xFFED` = −1.9 A (idle standby draw); +194 (`0x00C2`) during 120 V charging |
 | 8..9   | BE u16  | Cell-mV spread (max − min) — iBMS "Cell volt. delta" (`0x0005` = 0.005 V on screen); high byte never seen non-zero | 4–15 mV; r ≈ 0.83 vs `0x2820`/`0x2828`; exact match ≈ 76 % of the time (small skew from staggered polls) |
-| 10     | u8      | Raw state code — meaning **UNKNOWN**. Values 50–54 seen across the dual captures; it does **not** map cleanly to charge/discharge direction or to current magnitude. Examples: 52 appears in both ~19 A charging (L1 10→100 %) and ~19 A discharging (mowing); 50 only under heavier discharge; 53 under both 38 A L2 charging **and** idle (0 A) at high SOC/voltage (97.5 %, 82.7 V); 54 near-idle on L2. Derive charge/discharge from the signed current (bytes 6..7) instead. An earlier CONFIRMED {50 = discharge, 51 = idle, 52 = charge} reading fit the two short early captures but is contradicted by the longer L1/L2/idle ones. Mirrored 99.9 % by `0x2810` byte 9. | 50–54; not a clean direction/level indicator |
+| 10     | u8      | Raw state code — meaning **UNKNOWN**. Values 50–54 seen across the dual captures; it does **not** map cleanly to charge/discharge direction or to current magnitude. Examples: 52 appears in both ~19 A charging (L1 10→100 %) and ~19 A discharging (mowing); 50 only under heavier discharge; 53 under both 38 A L2 charging **and** idle (0 A) at high SOC/voltage (97.5 %, 82.7 V); 54 near-idle on L2. Derive charge/discharge from the signed current (bytes 6..7) instead. An earlier CONFIRMED {50 = discharge, 51 = idle, 52 = charge} reading fit the two short early captures but is contradicted by the longer L1/L2/idle ones. Across a full 13.75 h L2 charge + idle capture it dithered 51–53 the whole time (348 one-count flips), at 38 A and at 0 A alike, with no correlation to voltage, current, temperature or supply rail — it behaves like a noisy analog reading, not a state. Mirrored 99.9 % by `0x2810` byte 9. | 50–54; not a clean direction/level indicator |
 | 11     | u8      | `0x06` constant — UNKNOWN            | constant        |
 
 ### Peak data — DID cluster `0x2820`/`0x2828`/`0x2830`/`0x2838` (UDAN `0x06`)
@@ -231,10 +231,11 @@ dual capture):
 
 | Byte    | Idle (charger off) | Active (charging) | Interpretation                          |
 |---------|--------------------|-------------------|-----------------------------------------|
-| 0       | `00`               | `02`              | Active-alarm count? (matches CSV "Alarm number" col) |
+| 0       | `00`               | `02`              | Status — `02` whenever a charger is present. **Not** an active-alarm count (see the full L2 charge note below) |
 | 1       | `00`               | `03`              | Status bit — set when charging engages   |
 | 2       | `00`               | `01`              | Static `01` once charger present         |
-| 3–4     | `00 00`            | `01 01`           | Status bits — set when charging engages  |
+| 3       | `00`               | `01`              | **Charge being delivered** — sets ~1 s after bytes 1 / 4, drops to `00` at charge termination while the charger stays plugged in (TENTATIVE: one full L2 charge) |
+| 4       | `00`               | `01`              | Status bit — set when charging engages, stays set after completion while plugged in |
 | 5–6     | `00 00`            | `02 EE..02 F1`    | **Charger output voltage, BE u16 × 0.1 V** — mirrors FF50 `data[0..1]` (75.0–75.3 V here). Tracks pack V while delivering. |
 | 7–8     | `00 00`            | `00 C7`           | **Charger output current, BE u16 × 0.1 A** — mirrors FF50 `data[2..3]` (19.9 A at `00 C7`). |
 | 9–10    | `00 00`            | counts up 1/s     | **Charging elapsed, BE u16 seconds** — CONFIRMED against the iBMS "Time charged" / "Charging elapsed" fields during a live 240 V charge (`01 A7` = 423 s ↔ `7m3s`) |
@@ -242,7 +243,7 @@ dual capture):
 | 13–20   | `00`               | `00`              | Reserved / zero                          |
 | 21      | `FF`               | `00`              | Status — `FF` when no charger, `00` during charge |
 | 22–23   | `00`               | `00`              | Reserved                                 |
-| 24      | `FF`               | `00`              | Status — same flip as byte 21            |
+| 24      | `FF`               | `00`              | Status — same flip as byte 21; goes `40` once the charger stops delivering (FF50 flags `08`). TENTATIVE: bytes 21–24 are the 4-byte charger fault status of the history `0x94` record |
 | 25      | `FF`               | `FC`              | Status — `FF` no charger, `FC` charging  |
 | 26–30   | `FF`               | `FF`              | True sentinels (constant)                |
 
@@ -250,7 +251,9 @@ dual capture):
 diagnostic-port (0x4000) and broadcast (FF50E5) frame capture: the
 Elcon status frame's BE-16 output voltage (bytes 5–6) and BE-16 output
 current (bytes 7–8). The FF50 fault-flag byte (`data[4]`) is **not**
-mirrored; see DOCUMENTATION.md §FF50E5 for the full frame layout.
+mirrored there; byte 24 appears to carry it in a different encoding (see
+the full L2 charge note below). DOCUMENTATION.md §FF50E5 has the full
+frame layout.
 
 **`0x4000` feeds the System overview "Charge info" panel** (TENTATIVE). The
 iBMS polls it only on the System overview, Cell info and Charge info tabs,
@@ -270,10 +273,33 @@ which of the five bytes drives which field is still open. With the key off
 the BMS stopped answering about 1.5 s after the unplug (wake mask `0x0F50`
 went `02` → `00`).
 
-**Implication for the UDAN `0x87 = DID 0x4000` mapping.** Byte 0 plausibly
-mirrors the CSV "Alarm number" column (count of active alarms), and the
+**Full L2 charge with live fault transitions** (dual capture, 2026-12-28:
+28.8 → 100 % SOC in 5 h 57 m, then 7.8 h plugged in idle, 49,492 polls):
+
+- **Byte 0 stayed `02` throughout** while broadcast `F108F3` went from no
+  fault to code 109 + 140, back to none, to 109 + 140 again, then added 102,
+  then 142–145 at termination. Byte 0 is therefore not a count of active
+  alarms.
+- Engage sequence at plug-in: bytes 0 / 2 first (`02 00 01 00 00`), bytes
+  1 / 4 0.5 s later (`02 03 01 00 01`), byte 3 one second after that
+  (`02 03 01 01 01`). At termination only byte 3 dropped; the rest held
+  for the whole plugged-in idle period.
+- Byte 24 went `00` → `40` 2 s after the BMS commanded stop, within one
+  poll of FF50 `data[4]` going `00` → `08`. The other candidate bytes
+  (21–23) stayed `00`. The AC unplug at the end (FF50 `0C`) fell just after
+  the last poll, so the `04` = `Abnormal Input Volt.` value known from the
+  history record was not seen here.
+- **Elapsed (bytes 9–10) keeps counting after the charge completes**, as
+  long as the charger is plugged in (21443 s at termination, 49488 s at the
+  last poll). Remaining (bytes 11–12) goes to `00 00` at termination, and
+  is recomputed from the present current: it jumped 1630 → 3186 s when the
+  current stepped 39 → 20 A and 1401 → 2828 s at 20 → 10 A. The initial
+  estimate was 20085 s against 21443 s actual.
+
+**Implication for the UDAN `0x87 = DID 0x4000` mapping.** Byte 0 was
+thought to mirror the CSV "Alarm number" column (count of active alarms), and the
 historical on-pack alarm CSV showing `ChgOV` + `ChgPackOV` as persistent
-Lvl 1 alarms is consistent with byte 0 = `0x02` in our capture (= 2
+Lvl 1 alarms was consistent with byte 0 = `0x02` in our capture (= 2
 alarms still active). But the rest of the 31-byte block is dominated by
 charging telemetry, not severity codes. Two possibilities remain open:
 
@@ -286,9 +312,11 @@ charging telemetry, not severity codes. Two possibilities remain open:
     block that UDAN tag `0x99` ("Charging state / ChgState — UNKNOWN")
     refers to.
 
-Still TENTATIVE. The 76-category Alarm CSV's per-byte-to-column mapping
-remains unresolved — a capture with a *new* fault firing (i.e. byte 0
-incrementing past `0x02`) is needed to pin it down. The newer XLSX
+The 2026-12-28 full L2 charge was the capture with *new* faults firing
+live, and byte 0 did not move (see above), so the "byte 0 = alarm count"
+half of the mixed-purpose reading is refuted and the mis-attributed-DID
+reading is the one left standing (TENTATIVE). The 76-category Alarm CSV's
+per-byte-to-column mapping remains unresolved. The newer XLSX
 export *does* contain rich alarm-history data — 2,942 rows with
 `Alarm number > 0` spanning **8 distinct categories** (LowSoc Lvl 3,
 ChgOV, ChgPackOV, DchgTdiff, DchgOV, DchgPackOV, ChargerComm,
@@ -355,7 +383,7 @@ the Cell info tab as balancing / open-wire data).
 | `0x0EA0` | 5        | `FF FF FF FF FF` | SCH_T1..T3 + FCH_T1..T2 charge-port temps, all Invalid          | TENTATIVE  |
 | `0x0EA1` | 10       | 10 × `FF`        | The matching five port voltages (BE u16), all Invalid           | TENTATIVE  |
 | `0x2803` | 4        | `FF FF FF FF`    | Two of Real cap remain / Chg cap / Time to charge               | TENTATIVE  |
-| `0x2804` | 5        | 5 × `FF`         | Remainder of the same group                                     | TENTATIVE  |
+| `0x2804` | 5        | 5 × `FF`         | Remainder of the same group. Latched `FF 8A 8A FF FF` at the instant an L2 charge completed and held it while plugged in — meaning of 138 (or `0x8A8A`) UNKNOWN; `0x2803` stayed all `FF` | TENTATIVE  |
 | `0x0960`, `0x0961` | 1 each | `00`     | Elec. lock driving / actual state (`00` = Unlocked)             | TENTATIVE  |
 | `0x0ED6`, `0x0ED7` | —    | NRC `0x31`       | Requested by the tab, rejected by this pack                     | —          |
 
@@ -441,7 +469,7 @@ the guess, from read order).
 | `0x3058`, `0x305A` | DchgTransOC, ChgCurAbnormal  | unset (`8000`)                       | TENTATIVE  |
 | `0x305C`, `0x305E` | ChgHeatOC, DchgHeatOC        | NRC `0x31` — UI shows `NA`           | TENTATIVE  |
 | `0x3070`          | not on a captured screenshot  | 49.9 / 49.9 / 9.9 (raw 499, 499, 99) | UNKNOWN    |
-| `0x3080`, `0x3082` | ChgOV, DchgOV (cell)         | 4.151 / 4.181 / 4.231 V              | TENTATIVE (tab rows not screenshotted) |
+| `0x3080`, `0x3082` | ChgOV, DchgOV (cell)         | 4.151 / 4.181 / 4.231 V              | LVL 1 value CONFIRMED live (below); labels TENTATIVE (tab rows not screenshotted) |
 | `0x3090`, `0x3092` | ChgUV, DchgUV (cell)         | 3.199 / 3.099 / 2.999 V              | CONFIRMED (pair order TENT) |
 | `0x30A0`, `0x30A2` | ChgVdiff, DchgVdiff (cell)   | 0.301 / 0.401 / 0.701 V              | CONFIRMED (pair order TENT) |
 | `0x30B0`          | ChgOT                         | 51 / 54 / 56 °C                      | CONFIRMED  |
@@ -452,6 +480,23 @@ the guess, from read order).
 | `0x30D4`, `0x30D6`, `0x3060` | —                  | NRC `0x31`                           | —          |
 | `0x30E3`          | HighSoc                       | 100.1 / 100.1 / 101.1 %              | CONFIRMED  |
 | `0x30E5`          | LowSoc                        | 14.9 / 14.9 / 14.9 %                 | CONFIRMED  |
+
+**Two LVL 1 thresholds seen tripping live** (full L2 charge dual capture,
+2026-12-28), each against the broadcast `F108F3` bitmap:
+
+- **Cell ChgOV 4.151 V** — `F108F3` byte 2 = `04` (code 109 "Battery over
+  voltage") plus byte 7 bit 0 (140) asserted within 1 s of the top cell
+  (`0x2820`) first reading 4151 mV, cleared 3.4 s later once the current
+  step-down had pulled that cell to 4148 mV, and re-asserted for good when
+  it reached 4151 mV again 9 min later.
+- **ChgPackOV 83.1 V** — byte 0 = `10` (code 102 "Total voltage is too
+  high") asserted 2–3 s after `0x2800` pack voltage first read 83.1 V,
+  consistent with the 2 s delay in `0x3030`. The top cell was at 4157 mV,
+  short of any cell threshold.
+
+Both 2-bit pairs read `01`, which fits the pair carrying the alarm level
+(TENTATIVE — LVL 2 / 3 never reached; the charge terminated at a top cell
+of 4180 mV, 1 mV under ChgOV LVL 2).
 
 Where a Chg / Dchg pair has different values (`0x30B0`/`B2`, `0x30C0`/`C2`)
 the lower DID is the charge variant; the "pair order TENT" rows assume the
@@ -661,8 +706,8 @@ capture):
 | `0x2828` top-1 min-cell tuple              | `F102F3` data[3..4] BE + data[6]     | Min cell mV + 1-based cell number         |
 | `0x2830` top-1 max-temp tuple              | `F104F3` data[0] + data[2]           | Max module °C + 1-based probe number      |
 | `0x2838` top-1 min-temp tuple              | `F104F3` data[1] + data[3]           | Min module °C + 1-based probe number      |
-| `0x4000` byte 0 (active-alarm count, TENTATIVE) | `F108F3` (active fault bitmap)  | `F108F3` is the authoritative broadcast bitmap; `0x4000`'s relationship to alarms is now questioned — see the `0x4000` section above. |
-| `0x4000` bytes 5..8 (charger telemetry block) | `FF50E5` `data[0..3]`         | Charger output V (BE u16 × 0.1 V) + output I (BE u16 × 0.1 A); the FF50 fault-flag byte is not mirrored; bytes 9..12 are elapsed / remaining seconds, which FF50 does not carry |
+| `0x4000` byte 0 (**not** an alarm count) | `F108F3` (active fault bitmap)  | `F108F3` is the authoritative broadcast bitmap; `0x4000` byte 0 did not follow it through live fault transitions — see the `0x4000` section above. |
+| `0x4000` bytes 5..8 (charger telemetry block) | `FF50E5` `data[0..3]`         | Charger output V (BE u16 × 0.1 V) + output I (BE u16 × 0.1 A); the FF50 fault-flag byte is not mirrored bit-for-bit (byte 24 = `40` tracks FF50 flags `08`, TENTATIVE); bytes 9..12 are elapsed / remaining seconds, which FF50 does not carry |
 
 The diagnostic-port DIDs expose the **full** BMS internal state (cell
 extrema as top-4 sorted tuples, calibration tables, identity blocks,
