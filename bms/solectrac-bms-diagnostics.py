@@ -970,7 +970,25 @@ ALL_POLLS = [
     # 0x0ED2 = CP freq + duty; 0x0ED5 answers but is UNKNOWN. The rest of
     # 0x0ED0..0x0ED7 are rejected (NRC 0x31) on this pack, so they are skipped.
     *[(did, _store_open_wire(did)) for did in (0x0ED0, 0x0ED1, 0x0ED2, 0x0ED5)],
-    # Extended identity / config
+]
+
+
+def _store_str(attr):
+    def _set(data: bytes, st: BmsState):
+        setattr(st, attr, data.decode("ascii", errors="replace").rstrip("\x00"))
+    return _set
+
+
+# (DID, decoder) for blocks that never change while connected: identity
+# strings, pack topology, battery config. Read once at startup instead of on
+# every cycle.
+STATIC_POLLS = [
+    (0xF195, _store_str("fw_version")),
+    (0xA50F, _store_str("hw_string")),
+    (0xA500, lambda d, st: setattr(st, "discovery", d[0] if d else None)),
+    (0x0202, lambda d, st: setattr(st, "cell_index_map", list(d))),
+    (0x0205, lambda d, st: setattr(st, "probe_channel_map", list(d))),
+    (0x0100, _store("batt_config")),
     (0xA503, _store("ident_503")),
     (0xA505, _store_ident("fwid")),
     (0xA50D, _store_ident("hwid", as_hex=True)),
@@ -978,7 +996,6 @@ ALL_POLLS = [
     (0xA502, _store_ident("product")),
     (0xA506, _store_ident("burn_id")),
     (0xA507, _store_ident("scid")),
-    (0x0100, _store("batt_config")),
 ]
 
 
@@ -1010,28 +1027,17 @@ def probe_once(transport, st: BmsState, lock: threading.Lock):
             st.probe[f"0x{did:04X}"] = val
 
 
-def read_identity(transport, st: BmsState):
-    try:
-        st.fw_version = transport.read_did(0xF195).decode("ascii", errors="replace").rstrip("\x00")
-    except (IsoTpError, UdsError) as e:
-        st.last_error = f"0xF195: {e}"
-    try:
-        st.hw_string = transport.read_did(0xA50F).decode("ascii", errors="replace").rstrip("\x00")
-    except (IsoTpError, UdsError) as e:
-        st.last_error = f"0xA50F: {e}"
-    try:
-        d = transport.read_did(0xA500)
-        st.discovery = d[0] if d else None
-    except (IsoTpError, UdsError) as e:
-        st.last_error = f"0xA500: {e}"
-    try:
-        st.cell_index_map = list(transport.read_did(0x0202))
-    except (IsoTpError, UdsError) as e:
-        st.last_error = f"0x0202: {e}"
-    try:
-        st.probe_channel_map = list(transport.read_did(0x0205))
-    except (IsoTpError, UdsError) as e:
-        st.last_error = f"0x0205: {e}"
+def read_static(transport, st: BmsState, lock: threading.Lock):
+    """Read every STATIC_POLLS DID once."""
+    for did, decoder in STATIC_POLLS:
+        try:
+            data = transport.read_did(did)
+        except (IsoTpError, UdsError) as e:
+            with lock:
+                st.last_error = f"0x{did:04X}: {e}"
+            continue
+        with lock:
+            decoder(data, st)
 
 
 def poll_once(transport, st: BmsState, lock: threading.Lock, jsonl=None):
@@ -1084,7 +1090,7 @@ def poller_thread(transport, st: BmsState, lock: threading.Lock,
         transport.drain()
         with lock:
             pass  # let any startup race settle
-        read_identity(transport, st)
+        read_static(transport, st, lock)
         if probe:
             probe_once(transport, st, lock)
         next_t = time.monotonic()
