@@ -490,6 +490,8 @@ class BmsState:
     hlss_state: bytes = b""        # 0x0900 — 7 × u8, 1 = Close, 0 = Open
     hlss_feedback: bytes = b""     # 0x0901 — 7 × BE u16 feedback mV (FFFF = absent)
     hlss_current: bytes = b""      # 0x0902 — 7 × BE u16 feedback current
+    # Open/close transitions seen since startup, newest last
+    hlss_events: deque = field(default_factory=lambda: deque(maxlen=50))
 
     # BMU on-board rails (BMS tab)
     bmu_power: bytes = b""         # 0x1600 — BMU power-supply rail (~12.75 V)
@@ -596,6 +598,7 @@ class BmsState:
             },
             "alarms_raw": self.alarms_raw.hex(),
             "hlss": hlss_rows(self.hlss_state, self.hlss_feedback, self.hlss_current),
+            "hlss_events": list(self.hlss_events),
             "bmu": {
                 "power": self.bmu_power.hex(),
                 "rail_v": self.bmu_rail_v,
@@ -913,6 +916,23 @@ def decode_temps(data: bytes, st: BmsState):
     st.temp_c = [b - 50 for b in data]
 
 
+def decode_hlss_state(data: bytes, st: BmsState):
+    # 0x0900. Log every slot that changed since the previous poll (the first
+    # poll only sets the baseline). `ts` is host wall-clock time.
+    old = st.hlss_state
+    st.hlss_state = data
+    if not old:
+        return
+    for i, (was, now) in enumerate(zip(old, data)):
+        if bool(was) != bool(now):
+            st.hlss_events.append({
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "name": HLSS_NAMES[i] if i < len(HLSS_NAMES) else f"slot {i}",
+                "closed": bool(now),
+                "pack_a": st.pack_a,
+            })
+
+
 def decode_hv_detect(data: bytes, st: BmsState):
     # 0x0E00 — 12 bytes = 6 × BE u16 × 0.1 V: B+, HV1 (Main+), HV2, HV3, HV4,
     # HV5. 0xFFFF = "Invalid" (HV4 / HV5 on this pack). Matches the iBMS
@@ -1062,7 +1082,7 @@ ALL_POLLS = [
     # Alarms
     (0x4000, _store("alarms_raw")),
     # Hlss (contactor) cluster
-    (0x0900, _store("hlss_state")),
+    (0x0900, decode_hlss_state),
     (0x0901, _store("hlss_feedback")),
     (0x0902, _store("hlss_current")),
     # BMU on-board rails
@@ -1471,6 +1491,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <h3>0x0900 state / 0x0901 feedback voltage / 0x0902 feedback current</h3>
       <table id="hlss-table"></table>
     </div>
+    <div class="panel" style="margin-top:12px;">
+      <h3>Open / close events since startup</h3>
+      <table id="hlss-events"></table>
+    </div>
   </section>
 
   <section id="bmu">
@@ -1743,6 +1767,17 @@ function renderLimits(rows) {
   $('limits-table').innerHTML = `<thead><tr><th>Fault</th><th>Live</th><th>LVL 1</th><th>LVL 2</th><th>LVL 3</th><th>Margin</th></tr></thead><tbody>${body}</tbody>`;
 }
 
+function renderHlssEvents(events) {
+  if (!events || !events.length) {
+    $('hlss-events').innerHTML = `<tbody><tr><td class="sub">none yet</td></tr></tbody>`;
+    return;
+  }
+  const body = events.slice().reverse().map(e => `<tr><td class="tag">${e.ts}</td><td>${e.name}</td>
+    <td>${e.closed ? '<span class="badge ok">Close</span>' : '<span class="badge warn">Open</span>'}</td>
+    <td class="num">${e.pack_a == null ? dash : e.pack_a.toFixed(1) + ' A'}</td></tr>`).join('');
+  $('hlss-events').innerHTML = `<thead><tr><th>Host time</th><th>Switch</th><th>Went</th><th>Pack current</th></tr></thead><tbody>${body}</tbody>`;
+}
+
 function renderHlss(rows) {
   // 0x0900 / 0x0901 / 0x0902 decoded server-side into one row per fitted slot.
   if (!rows || !rows.length) {
@@ -1920,6 +1955,7 @@ async function refresh() {
     renderOverview(s);
     renderLimits(s.limits);
     renderHlss(s.hlss);
+    renderHlssEvents(s.hlss_events);
     renderBmu(s.bmu);
     renderChargePort(s.charge_port);
     renderIdentity(s.identity);
