@@ -4,9 +4,10 @@
 A background thread polls the UDS DIDs documented in bms/README.md over
 0x740 (request) / 0x748 (response). The HTTP server on localhost serves a
 single-page dashboard that re-renders the snapshot at ~1 Hz, organised into
-five sections matching the iBMS UI tabs:
+sections that roughly follow the iBMS UI tabs:
 
   Overview    identity + pack state + per-cell voltages + temps + extremes + alarms
+  Limits      0x30xx alarm-threshold tables against the live value each guards
   Contactors  0x0900 / 0x0901 / 0x0902 Hlss state, feedback voltage, feedback
               current (HSS1..HSS4 + LSS1)
   BMU         0x1600 BMU rails, 0x1620 on-board temps, 0x0E00 HV detection,
@@ -421,6 +422,8 @@ class BmsState:
     fw_version: Optional[str] = None
     hw_string: Optional[str] = None
     discovery: Optional[int] = None
+    # Alarm-threshold tables, raw by DID (one-shot) — see LIMITS
+    limit_raw: dict = field(default_factory=dict)
     # --probe raw hex by DID (one-shot)
     probe: dict = field(default_factory=dict)
     # Pack topology, static (one-shot)
@@ -618,6 +621,7 @@ class BmsState:
                 "cell_extremum": self.cell_extremum.hex(),
                 "cell_index": self.cell_index.hex(),
             },
+            "limits": limit_rows(self),
             "probe": dict(self.probe),
             "comms": {
                 "transport": self.transport_desc,
@@ -680,6 +684,114 @@ def hlss_rows(state: bytes, feedback: bytes, current: bytes) -> list:
             "feedback_v": None if mv is None else mv / 1000.0,
             "feedback_raw": _be_u16(current, i * 2) if len(current) >= i * 2 + 2 else None,
         })
+    return rows
+
+
+# --- Protection limits (alarm-threshold tables, bms/README.md) --------------
+#
+# Each 32-byte table is four alarm levels × four BE u16: threshold, recovery
+# threshold, delay × 0.01 s, recovery delay × 0.01 s. Only the even DID of
+# each Sys. para / Cal. para pair is read; the two are identical on the one
+# pack examined.
+
+# kind → (unit, decimals, raw → value, extra "unset" raw besides 0xFFFF)
+LIMIT_KINDS = {
+    "pack_v": ("V", 1, lambda r: r / 10.0, None),
+    "amp":    ("A", 1, lambda r: r / 10.0, 0x8000),
+    "cell_v": ("V", 3, lambda r: r / 1000.0, None),
+    "temp":   ("°C", 0, lambda r: r - 50, 0x00FF),
+    "soc":    ("%", 1, lambda r: r / 10.0, None),
+}
+
+
+def _cells_v(st, fn):
+    return fn(st.cell_mv) / 1000.0 if st.cell_mv else None
+
+
+def _temps(st, fn):
+    return fn(st.temp_c) if st.temp_c else None
+
+
+def _amps(st, sign):
+    return None if st.pack_a is None else max(sign * st.pack_a, 0.0)
+
+
+# (fault name, kind, trips when live is over the threshold?, live getter,
+#  [(DID, variant label)], variant order known?). Variants whose tables are
+#  identical are shown as one row; where they differ and the order is not
+#  known the label gets a "?" (see the README's "pair order TENT" rows).
+LIMITS = [
+    ("PackOV", "pack_v", True, lambda st: st.pack_v, [(0x3030, "Chg"), (0x3032, "Dchg")], False),
+    ("PackUV", "pack_v", False, lambda st: st.pack_v, [(0x3040, "Chg"), (0x3042, "Dchg")], False),
+    ("charge OC", "amp", True, lambda st: _amps(st, +1),
+     [(0x3050, "AcChg"), (0x3052, "DcChg"), (0x3054, "Feedback")], False),
+    ("DchgContOC", "amp", True, lambda st: _amps(st, -1), [(0x3056, "")], True),
+    ("cell OV", "cell_v", True, lambda st: _cells_v(st, max), [(0x3080, "Chg"), (0x3082, "Dchg")], False),
+    ("cell UV", "cell_v", False, lambda st: _cells_v(st, min), [(0x3090, "Chg"), (0x3092, "Dchg")], False),
+    ("cell Vdiff", "cell_v", True, lambda st: _cells_v(st, lambda c: max(c) - min(c)),
+     [(0x30A0, "Chg"), (0x30A2, "Dchg")], False),
+    ("OT", "temp", True, lambda st: _temps(st, max), [(0x30B0, "Chg"), (0x30B2, "Dchg")], True),
+    ("UT", "temp", False, lambda st: _temps(st, min), [(0x30C0, "Chg"), (0x30C2, "Dchg")], True),
+    ("Tdiff", "temp", True, lambda st: _temps(st, lambda t: max(t) - min(t)),
+     [(0x30D0, "Chg"), (0x30D2, "Dchg")], False),
+    ("HighSoc", "soc", True, lambda st: st.soc_pct, [(0x30E3, "")], True),
+    ("LowSoc", "soc", False, lambda st: st.soc_pct, [(0x30E5, "")], True),
+]
+LIMIT_DIDS = [did for *_, dids, _known in LIMITS for did, _ in dids]
+
+
+def decode_limit_table(data: bytes, kind: str) -> list:
+    """Four levels → [{thr, rec, delay_s, rec_delay_s} or None if unset]."""
+    _unit, _dec, conv, unset = LIMIT_KINDS[kind]
+    levels = []
+    for off in range(0, 32, 8):
+        thr = _be_u16(data, off)
+        if len(data) < off + 8 or thr in (0xFFFF, unset):
+            levels.append(None)
+            continue
+        # Tdiff tables carry the −50 offset too (raw 59 = 9 °C on screen).
+        levels.append({"thr": conv(thr), "rec": conv(_be_u16(data, off + 2)),
+                       "delay_s": _be_u16(data, off + 4) / 100.0,
+                       "rec_delay_s": _be_u16(data, off + 6) / 100.0})
+    return levels
+
+
+def limit_rows(st) -> list:
+    """One row per distinct threshold table, with the live value it guards,
+    the margin to LVL 1 (positive = inside the limit) and the highest level
+    currently crossed (0 = none)."""
+    rows = []
+    for name, kind, over, live_fn, dids, order_known in LIMITS:
+        unit, decimals, _conv, _unset = LIMIT_KINDS[kind]
+        groups = []     # [(levels, [labels])], identical tables merged
+        for did, label in dids:
+            raw = st.limit_raw.get(did)
+            if raw is None:
+                continue
+            levels = decode_limit_table(raw, kind)
+            for g_levels, labels in groups:
+                if g_levels == levels:
+                    labels.append(label)
+                    break
+            else:
+                groups.append((levels, [label]))
+        live = live_fn(st)
+        for levels, labels in groups:
+            if not any(levels):
+                continue
+            prefix = "/".join(l for l in labels if l)
+            if len(groups) > 1 and not order_known:
+                prefix += "?"
+            hit, margin = 0, None
+            if live is not None:
+                for n, lv in enumerate(levels, 1):
+                    if lv and (live >= lv["thr"] if over else live <= lv["thr"]):
+                        hit = n
+                first = next(lv for lv in levels if lv)
+                margin = round((first["thr"] - live) if over else (live - first["thr"]), 3)
+            rows.append({"name": f"{prefix} {name}".strip(), "unit": unit, "decimals": decimals,
+                         "over": over, "live": live, "levels": levels,
+                         "margin": margin, "hit": hit})
     return rows
 
 
@@ -977,6 +1089,12 @@ ALL_POLLS = [
 ]
 
 
+def _store_limit(did: int):
+    def _set(data: bytes, st: BmsState):
+        st.limit_raw[did] = data
+    return _set
+
+
 def _store_str(attr):
     def _set(data: bytes, st: BmsState):
         setattr(st, attr, data.decode("ascii", errors="replace").rstrip("\x00"))
@@ -984,7 +1102,7 @@ def _store_str(attr):
 
 
 # (DID, decoder) for blocks that never change while connected: identity
-# strings, pack topology, battery config. Read once at startup instead of on
+# strings, pack topology, battery config, alarm-threshold tables. Read once at startup instead of on
 # every cycle.
 STATIC_POLLS = [
     (0xF195, _store_str("fw_version")),
@@ -1000,6 +1118,7 @@ STATIC_POLLS = [
     (0xA502, _store_ident("product")),
     (0xA506, _store_ident("burn_id")),
     (0xA507, _store_ident("scid")),
+    *[(did, _store_limit(did)) for did in LIMIT_DIDS],
 ]
 
 
@@ -1295,6 +1414,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <nav class="topbar">
   <span class="title">BMS Diagnostics for Solectrac Tractor</span>
   <a href="#overview">Overview</a>
+  <a href="#limits">Limits</a>
   <a href="#hlss">Contactors</a>
   <a href="#bmu">BMU</a>
   <a href="#chargeport">Charge port</a>
@@ -1333,6 +1453,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <h3>Top-4 NTCs (0x2830 max / 0x2838 min)</h3>
         <table id="ov-peak-t"></table>
       </div>
+    </div>
+  </section>
+
+  <section id="limits">
+    <h2>Protection limits</h2>
+    <div class="panel">
+      <h3>Alarm thresholds (0x30xx) vs live values</h3>
+      <table id="limits-table"></table>
+      <div class="sub" style="margin-top:8px;">Margin is the distance from the live value to LVL 1; a badge marks the highest level currently crossed. Thresholds are read once at startup.</div>
     </div>
   </section>
 
@@ -1599,6 +1728,21 @@ function renderAlarms(hex) {
   <div class="hex" style="margin-top:8px;">${hexSpaced(hex)}</div>`;
 }
 
+function renderLimits(rows) {
+  if (!rows || !rows.length) {
+    $('limits-table').innerHTML = `<tbody><tr><td class="sub">${dash}</td></tr></tbody>`;
+    return;
+  }
+  const body = rows.map(r => {
+    const f = v => v == null ? dash : `${Number(v).toFixed(r.decimals)} ${r.unit}`;
+    const lv = r.levels.slice(0, 3).map(l => `<td class="num">${l ? (r.over ? '≥ ' : '≤ ') + f(l.thr) : dash}</td>`).join('');
+    const badge = r.hit ? ` <span class="badge err">LVL ${r.hit}</span>` : '';
+    return `<tr><td class="tag">${r.name}</td><td class="num">${f(r.live)}</td>${lv}
+      <td class="num">${f(r.margin)}${badge}</td></tr>`;
+  }).join('');
+  $('limits-table').innerHTML = `<thead><tr><th>Fault</th><th>Live</th><th>LVL 1</th><th>LVL 2</th><th>LVL 3</th><th>Margin</th></tr></thead><tbody>${body}</tbody>`;
+}
+
 function renderHlss(rows) {
   // 0x0900 / 0x0901 / 0x0902 decoded server-side into one row per fitted slot.
   if (!rows || !rows.length) {
@@ -1774,6 +1918,7 @@ async function refresh() {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const s = await r.json();
     renderOverview(s);
+    renderLimits(s.limits);
     renderHlss(s.hlss);
     renderBmu(s.bmu);
     renderChargePort(s.charge_port);

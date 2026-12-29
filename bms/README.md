@@ -447,6 +447,10 @@ Where a Chg / Dchg pair has different values (`0x30B0`/`B2`, `0x30C0`/`C2`)
 the lower DID is the charge variant; the "pair order TENT" rows assume the
 same.
 
+The dashboard's "Limits" section reads the even DID of each table above
+once at startup and shows it against the live value it guards (pack V, pack
+current, max / min cell, max / min NTC, SOC).
+
 Other blocks in the dump:
 
 | DID      | Data                                         | Meaning                                                  | Confidence |
