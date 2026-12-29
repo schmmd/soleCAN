@@ -1190,6 +1190,13 @@ def stage_inject(args) -> None:
         # is visible at ship time.
         if args.sd_soak:
             sd0 = jget(j, "sd")
+            # recoveries / fail_op live in /sd/status, not /json's sd object.
+            def sd_status() -> dict:
+                try:
+                    return json.loads(http_get(args.host, "/sd/status")[2])
+                except Exception:  # noqa: BLE001 — diagnostics only
+                    return {}
+            st0 = sd_status()
             if not isinstance(sd0, dict) or sd0.get("state") != "logging":
                 report("SKIP", "SD write soak (sd state: "
                                f"{sd0.get('state') if isinstance(sd0, dict) else 'absent'})")
@@ -1205,6 +1212,7 @@ def stage_inject(args) -> None:
                 time.sleep(2.5)  # let the writer drain and hit a flush cycle
                 j1 = fetch_json(args.host)
                 sd1 = jget(j1, "sd", {})
+                st1 = sd_status()
                 # The SLCAN injector accepts frames over USB far faster than a
                 # 250 kbit/s bus can transmit them, so `sent` (USB-queued) hugely
                 # overcounts what reaches the wire — size the expectation from
@@ -1216,7 +1224,7 @@ def stage_inject(args) -> None:
                 if not check(sd1.get("state") == "logging",
                              "SD still logging after write soak",
                              f"state={sd1.get('state')} "
-                             f"fail_op={sd1.get('fail_op')!r}"):
+                             f"fail_op={st1.get('fail_op')!r}"):
                     return
                 # ~55 bytes per .asc line; require half the expectation to
                 # absorb line-length variation and the 1 Hz jsonl snapshots.
@@ -1227,7 +1235,7 @@ def stage_inject(args) -> None:
                       "soak bytes landed on the card",
                       f"kb_written +{got_kb} KB, device received {rx} frames "
                       f"(≈ {expect_kb:.0f} KB)")
-                rec = sd1.get("recoveries", 0) - sd0.get("recoveries", 0)
+                rec = st1.get("recoveries", 0) - st0.get("recoveries", 0)
                 if rec:
                     report("WARN", f"{rec} remount recoveries during soak — "
                                    "absorbed, but the card link is glitching")
