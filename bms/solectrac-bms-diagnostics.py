@@ -480,11 +480,12 @@ class BmsState:
     max_temps: list = field(default_factory=list)
     min_temps: list = field(default_factory=list)
 
-    # Active-session status (DID 0x4000). Byte 0 = alarm count
-    # (CONFIRMED against iBMS XLSX `Alarm state 0x87` -> `Alarm number`
-    # column at Δ ≤ 1 s); bytes 5..8 mirror FF50E5 data[0..3] (charger
-    # telemetry). The 0x4000 DID does NOT carry a per-alarm-category
-    # bitmap — that lives in F108F3 on the broadcast bus.
+    # Active-session status (DID 0x4000), layout in bms/README.md: bytes
+    # 0..4 charge status flags (byte 0 is NOT an alarm count), bytes 5..8
+    # mirror FF50E5 data[0..3] (charger output V / A, BE u16 × 0.1), bytes
+    # 9..12 charging elapsed / remaining seconds. The 0x4000 DID does NOT
+    # carry a per-alarm-category bitmap — that lives in F108F3 on the
+    # broadcast bus.
     alarms_raw: bytes = b""
 
     # Hlss (high/low-side switch = contactor) cluster, BMS tab. Seven slots
@@ -1465,7 +1466,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <table id="ov-counters"></table>
       </div>
       <div class="panel">
-        <h3>Status / alarm count (0x4000 byte 0)</h3>
+        <h3>Charge session status (0x4000)</h3>
         <div id="ov-alarms"></div>
       </div>
     </div>
@@ -1615,10 +1616,6 @@ function beU16(hex, off) {
   if (!hex || hex.length < (off + 2) * 2) return null;
   return parseInt(hex.slice(off * 2, off * 2 + 4), 16);
 }
-function leU16Bytes(bytes, off) {
-  if (!bytes || bytes.length < off + 2) return null;
-  return bytes[off] | (bytes[off + 1] << 8);
-}
 function bigNum(label, value, unit, sub) {
   return `<div class="panel">
     <h3>${label}</h3>
@@ -1742,30 +1739,23 @@ function renderAlarms(hex) {
   const bytes = parseHexBytes(hex);
   if (!bytes.length) { root.innerHTML = `<div class="sub">${dash}</div>`; return; }
 
-  const alarmCount = bytes[0];
-  const countHtml = alarmCount === 0
-    ? '<span class="badge ok">0</span>'
-    : `<span class="badge warn">${alarmCount} tentative</span>`;
-  const chargerStatus = bytes.length > 5 ? bytes[5] : null;
-  const vRaw = leU16Bytes(bytes, 6);
-  const iRaw = bytes.length > 8 ? bytes[8] : null;
-  const vOffset = chargerStatus === 0x02 ? 51.2 : chargerStatus === 0x03 ? 76.8 : null;
-  const mirrorV = vRaw != null && vOffset != null ? (vRaw / 10) + vOffset : null;
-  const mirrorA = iRaw != null ? iRaw / 10 : null;
-  const statusBlock = bytes.slice(1, 5).map(byteHex).join(' ');
+  // Layout per bms/README.md "0x4000": bytes 5..8 mirror FF50E5 data[0..3].
+  const vRaw = beU16(hex, 5);
+  const iRaw = beU16(hex, 7);
+  const elapsed = beU16(hex, 9);
+  const remaining = beU16(hex, 11);
+  const statusBlock = bytes.slice(0, 5).map(byteHex).join(' ');
   const tailSentinel = bytes.length >= 31 && bytes.slice(26, 31).every(b => b === 0xFF);
 
   root.innerHTML = `<table>
-    ${row('Byte 0 alarm count', countHtml)}
-    ${row('Bytes 1..4 status', `<span class="hex">${statusBlock || dash}</span>`)}
-    ${row('Charger status mirror (byte 5)', byteHex(chargerStatus))}
-    ${row('Charger voltage mirror', mirrorV == null ? dash : fmtNum(mirrorV, 1, 'V'))}
-    ${row('Charger current mirror (byte 8)', mirrorA == null ? dash : fmtNum(mirrorA, 1, 'A'))}
-    ${row('Charging elapsed (bytes 9..10) <span class="tent">TENT.</span>', bytes.length > 10 ? fmtDur(bytes[9] * 256 + bytes[10]) : dash)}
-    ${row('Remaining (bytes 11..12, raw) <span class="tent">TENT.</span>', bytes.length > 12 ? (bytes[11] === 0xFF && bytes[12] === 0xFF ? dash : bytes[11] * 256 + bytes[12]) : dash)}
+    ${row('Bytes 0..4 status', `<span class="hex">${statusBlock || dash}</span>`)}
+    ${row('Charger output voltage (bytes 5..6)', vRaw == null ? dash : fmtNum(vRaw / 10, 1, 'V'))}
+    ${row('Charger output current (bytes 7..8)', iRaw == null ? dash : fmtNum(iRaw / 10, 1, 'A'))}
+    ${row('Charging elapsed (bytes 9..10)', fmtDur(elapsed))}
+    ${row('Remaining (bytes 11..12)', remaining === 0xFFFF ? dash : fmtDur(remaining))}
     ${row('Tail 26..30', tailSentinel ? '<span class="badge ok">0xFF sentinels</span>' : '<span class="badge warn">not all 0xFF</span>')}
   </table>
-  <div class="sub" style="margin-top:8px;">0x4000 is mixed status/charger telemetry: byte 0 = alarm count (matches iBMS XLSX <code>Alarm number</code> column 1:1); bytes 5..8 mirror FF50E5 data[0..3] (charger V/A). Bytes 9..12 are read as the iBMS overview's Charging elapsed / Remaining fields (inferred from the panel layout, not yet checked against a charging session). F108F3 (broadcast bus) carries the per-fault bitmap, not 0x4000.</div>
+  <div class="sub" style="margin-top:8px;">0x4000 is charge-session status: bytes 0..4 are status flags (byte 0 = 02 whenever a charger is present; it is not an alarm count), bytes 5..8 mirror FF50E5 data[0..3] (charger output V/A, BE u16 × 0.1), bytes 9..12 are charging elapsed / remaining seconds. F108F3 (broadcast bus) carries the per-fault bitmap, not 0x4000.</div>
   <div class="hex" style="margin-top:8px;">${hexSpaced(hex)}</div>`;
 }
 
