@@ -15,8 +15,8 @@ FROM python:3.14-slim
 WORKDIR /project
 
 # Install the base dependency set (python-can, pyserial, rich) from
-# pyproject.toml's [project].dependencies. The `ble` and `canalyst` extras
-# are intentionally omitted — neither script needs them.
+# pyproject.toml's [project].dependencies. The `canalyst` extra is
+# intentionally omitted — neither script needs it.
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/
 COPY pyproject.toml ./
 RUN uv pip install --system --no-cache -r pyproject.toml

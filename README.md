@@ -19,14 +19,13 @@ J1939 CAN-bus tooling for a Solectrac electric tractor.
 
 Dependencies live in `pyproject.toml` (managed with `uv`). The base install
 (`python-can`, `pyserial`, `rich`) is enough for the analyzer and stream TUI;
-the `ble` and `canalyst` extras add `bless` and `canalystii` for the embedded
-BLE work and the Canalyst-II adapter respectively, and `all` pulls in both.
+the `canalyst` extra adds `canalystii` for the Canalyst-II adapter.
 
 ```sh
 uv sync                          # base
-uv sync --extra all              # everything
+uv sync --extra canalyst         # + Canalyst-II
 pip install .                    # base, via pip
-pip install '.[ble,canalyst]'    # everything, via pip
+pip install '.[canalyst]'        # + Canalyst-II, via pip
 ```
 
 ### `solecan-analyze.py` — offline decoder

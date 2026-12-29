@@ -130,7 +130,7 @@ CHGR_FLAGS_DELIVERING = 0x00
 # --- F108 fault bit tables -------------------------------------------------
 
 # All per-bit assignments confirmed by injection sweep on 2026-05-10
-# (solectrac-inject-f108.py). Per-source descriptions live in each script's
+# (util/inject.py). Per-source descriptions live in each script's
 # BMS_FAULT_DESCRIPTIONS table (display-only, operator-manual text).
 
 # Byte 7: 1 bit per dashboard system/maintenance code, with gaps and a
