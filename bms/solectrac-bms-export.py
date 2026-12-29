@@ -374,14 +374,19 @@ def dec_system(p):
 CHARGER_CONN = {2: "AC Chg"}
 S2_STATE = {0: "Open"}
 LOCK_STATE = {0: "Unlocked"}
+# Seen when AC was removed mid-charge. Bit 2 is "input voltage abnormal" in
+# the charger's own J1939 status byte too, so this is probably that bitmask
+# (TENTATIVE); only the one value is confirmed.
+CHARGER_FAULT = {0: "", 4: "Abnormal Input Volt."}
 
 
 def dec_charging(p):
-    # Bytes 13..17 and 22..26 were all-zero in every reference row, so the
+    # Bytes 13..15 and 22..26 were all-zero in every reference row, so the
     # field boundaries inside them are TENTATIVE.
     fault = u32(p, 13)
     return [CHARGER_CONN.get(p[2], p[2]), u16(p, 3), tenth(u16(p, 5)), tenth(u16(p, 7)),
-            tenth(u16(p, 9)), tenth(u16(p, 11)), fault or "", S2_STATE.get(p[17], p[17]),
+            tenth(u16(p, 9)), tenth(u16(p, 11)), CHARGER_FAULT.get(fault, fault),
+            S2_STATE.get(p[17], p[17]),
             u16(p, 18), u16(p, 20), u16(p, 22), u16(p, 24), LOCK_STATE.get(p[26], p[26]),
             temp(p[27]), temp(p[28]), temp(p[29])]
 
