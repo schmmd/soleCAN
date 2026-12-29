@@ -627,6 +627,13 @@ higher in the warmer sessions, so on that tractor b0..1 is a computed
 limit, not a constant. Whether the driver is temperature, the missing
 VC, or a different BMS configuration is unresolved.
 
+A further tractor, driving normally with VC and MC present (46.6 %
+SOC, 27–29 °C), settles at **141.2 A** rather than 145 A and drifts
+141.22 → 141.19 A within one 150 s drive while acceptance creeps
+109.87 → 109.99 A. So the limit is computed there too, and since this
+is the warmest pack in the set, cold alone does not explain the
+sub-145 A values.
+
 Bytes 0..1 stay pinned at 145.0 A throughout drive captures even when
 instantaneous pack current on F100F3 peaks far above it (246 A
 observed). It is therefore not an instantaneous ceiling — but it may
@@ -637,8 +644,8 @@ rolling-average currents are 143 A and 140 A, just under the published
 tractor the value itself never responds to load, temperature, or SOC
 in any capture (the only dynamics are the boot slew and the mode
 switch), so a static configured rating is as consistent with this
-tractor's data as a computed limit — but see the third shape above,
-where another tractor's value does move.
+tractor's data as a computed limit — but see the third shape above:
+on two other tractors the value does move.
 An inverted reading also fits: 100 A — the default-mode value — as the
 continuous rating, with 145 A a short-term boost allowance granted
 while the pack is healthy. Real instantaneous protection, if any, lives
@@ -725,10 +732,10 @@ clamp continuously.
 
 > **raw = (discharge_limit_a − 100 A) × pack_voltage_v / 10**
 
-Across 85,886 paired F107/F100 frames in 40 captures from three
+Across 87,951 paired F107/F100 frames in 42 captures from four
 tractors (drive, mowing, charging, boot ramps), the raw value matches
-to the nearest count in 85,881 frames and is off by one count in the
-other 5. No scale or offset was fitted; both are carried over from the
+to the nearest count in 87,941 frames and is off by one count in the
+other 10. No scale or offset was fitted; both are carried over from the
 bytes 6..7 decode.
 
 This replaces two earlier readings that only held because this

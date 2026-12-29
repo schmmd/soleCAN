@@ -397,9 +397,9 @@ DECODERS = [
     ("bms.limit.discharge_power_extra_w", "F107", "F3", "4-5", "BE u16 * 10",
      "w", "verified",
      "discharge-power allowance above the 100 A baseline, the twin of "
-     "bytes 6-7. Across 85,886 paired F107/F100 frames in 40 captures from "
-     "three tractors, raw == round((discharge_a - 100 A) * pack.voltage_v "
-     "/ 10) in 85,881 and is off by one count in 5. Supersedes the old "
+     "bytes 6-7. Across 87,951 paired F107/F100 frames in 42 captures from "
+     "four tractors, raw == round((discharge_a - 100 A) * pack.voltage_v "
+     "/ 10) in 87,941 and is off by one count in 10. Supersedes the old "
      "byte-4 'mode' and byte-5 'pack voltage echo' readings, which were "
      "this formula with discharge_a pinned at 145 A"),
     ("bms.limit.charge_power_extra_w", "F107", "F3", "6-7", "BE u16 * 10",
