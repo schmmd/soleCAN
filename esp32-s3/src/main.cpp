@@ -2641,6 +2641,14 @@ static void kellySetParam(JsonObject o, const uint8_t* f, const KellyParam& p) {
 // fields are 0/empty.
 void handleKellyConfig() {
     noteHttpActivity();
+    // The USB bridge's host is the one master on the Kelly line in this mode
+    // (loop() parks kellyPoll() for the same reason); a flash read would eat
+    // its replies and interleave frames with whatever it is sending.
+    if (g_usb_mode == USB_KELLY) {
+        server.send(409, "application/json",
+                    "{\"error\":\"Kelly link in use by the USB bridge\"}");
+        return;
+    }
     static uint8_t flash[512];
     int ok = kellyReadFlash(flash);
     if (ok < 0) {
