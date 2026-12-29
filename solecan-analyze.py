@@ -394,15 +394,14 @@ DECODERS = [
     ("bms.limit.charge_a", "F107", "F3", "2-3", "BE u16 * 0.01",
      "a", "verified",
      "max charge current; observed 100.0..130.0 A across current corpus"),
-    ("bms.limit.mode", "F107", "F3", "4", "u8 (raw)",
-     "", "verified",
-     "0x00 in charging captures, 0x01 in drive captures"),
-    ("bms.limit.byte5", "F107", "F3", "5", "u8 (raw)",
-     "", "tentative",
-     "coarse-quantized pack voltage echo: 0x71..0x77 (113..119) in "
-     "drive captures tracks F100F3 V_pack with R^2=0.97 (V_pack ~= "
-     "b5*0.2212 + 57.01, ~0.22 V/bit step); 0x00 while charging; "
-     "rare transients 0x4D/0x6B/0xA5/0xA7 during ignition/teardown"),
+    ("bms.limit.discharge_power_extra_w", "F107", "F3", "4-5", "BE u16 * 10",
+     "w", "verified",
+     "discharge-power allowance above the 100 A baseline, the twin of "
+     "bytes 6-7. Across 85,886 paired F107/F100 frames in 40 captures from "
+     "three tractors, raw == round((discharge_a - 100 A) * pack.voltage_v "
+     "/ 10) in 85,881 and is off by one count in 5. Supersedes the old "
+     "byte-4 'mode' and byte-5 'pack voltage echo' readings, which were "
+     "this formula with discharge_a pinned at 145 A"),
     ("bms.limit.charge_power_extra_w", "F107", "F3", "6-7", "BE u16 * 10",
      "w", "verified",
      "charge-power allowance above the 100 A baseline. Across 558,309 paired "
