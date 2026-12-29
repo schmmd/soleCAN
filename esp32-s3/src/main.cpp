@@ -253,7 +253,7 @@
 #define PACK_VOLTAGE_LSB_V      0.1f     // V per bit (F100F3 / FF50E5 bytes 0-1 BE)
 #define RPM_BIAS                0x0C80   // raw u16 value at 0 RPM
 #define LIMIT_CURRENT_LSB_A     0.01f    // A per bit for F107 limits
-#define LIMIT_POWER_EXTRA_LSB_W 10.0f    // W per bit for F107 charge allowance above 100 A baseline
+#define LIMIT_POWER_EXTRA_LSB_W 10.0f    // W per bit for F107 discharge/charge allowance above 100 A baseline
 #define CHARGER_I_LSB_A         0.1f     // A per bit for charger current
 
 // FF50E5 byte 4: Elcon/TC charger fault flags. 0x00 = actively delivering.
@@ -319,8 +319,7 @@ struct BmsLimits {
     float    discharge_a   = NAN;
     float    charge_a      = NAN;
     float    charge_power_extra_w = NAN;
-    uint8_t  mode          = 0;
-    uint8_t  byte5         = 0;
+    float    discharge_power_extra_w = NAN;
     bool     valid         = false;
     uint32_t last_seen_ms  = 0;
 };
@@ -1519,8 +1518,7 @@ void decodeCAN(uint32_t can_id, const uint8_t* raw, uint8_t len) {
             g_bms_limit.discharge_a = be16(d[0], d[1]) * LIMIT_CURRENT_LSB_A;
             g_bms_limit.charge_a    = be16(d[2], d[3]) * LIMIT_CURRENT_LSB_A;
             g_bms_limit.charge_power_extra_w = be16(d[6], d[7]) * LIMIT_POWER_EXTRA_LSB_W;
-            g_bms_limit.mode  = d[4];
-            g_bms_limit.byte5 = d[5];
+            g_bms_limit.discharge_power_extra_w = be16(d[4], d[5]) * LIMIT_POWER_EXTRA_LSB_W;
             g_bms_limit.valid = true;
 
         } else if (pgn == PGN_F108) {
@@ -2067,10 +2065,7 @@ String buildJson(bool pretty = true, bool minimal = false) {
         addFloat(lim, "discharge_a", g_bms_limit.discharge_a, 2);
         addFloat(lim, "charge_a",    g_bms_limit.charge_a,    2);
         addFloat(lim, "charge_power_extra_w", g_bms_limit.charge_power_extra_w, 0);
-        if (!minimal) {
-            lim["mode"]  = g_bms_limit.mode;
-            lim["byte5"] = g_bms_limit.byte5;
-        }
+        if (!minimal) addFloat(lim, "discharge_power_extra_w", g_bms_limit.discharge_power_extra_w, 0);
     }
 
     // Combined fault codes (BMS + Motor Controller)

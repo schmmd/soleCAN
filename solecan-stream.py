@@ -300,7 +300,7 @@ class State:
     limit_discharge_a: Channel = field(default_factory=Channel)
     limit_charge_a: Channel = field(default_factory=Channel)
     limit_charge_power_extra_w: Channel = field(default_factory=Channel)
-    limit_mode: Channel = field(default_factory=Channel)           # 0 chg / 1 drv
+    limit_discharge_power_extra_w: Channel = field(default_factory=Channel)
     # BMS-published SOC (F100F3 byte 4): % = raw × 0.4 − 0.8.
     bms_soc_pct: Channel = field(default_factory=Channel)
     # First SOC seen this session; current - start = session ΔSOC. Captured
@@ -407,7 +407,7 @@ _NAME_TO_ATTR = {
     "bms.limit.discharge_a": "limit_discharge_a",
     "bms.limit.charge_a": "limit_charge_a",
     "bms.limit.charge_power_extra_w": "limit_charge_power_extra_w",
-    "bms.limit.mode": "limit_mode",
+    "bms.limit.discharge_power_extra_w": "limit_discharge_power_extra_w",
     # FF50 charger
     "charger.flags": "chgr_flags",
     "charger.voltage_v": "chgr_v",
@@ -1494,6 +1494,8 @@ def state_to_json(state: State, now: float, mode: str) -> dict:
             lim["charge_a"] = round(state.limit_charge_a.value, 1)
         if state.limit_charge_power_extra_w.value is not None:
             lim["charge_power_extra_w"] = int(round(state.limit_charge_power_extra_w.value))
+        if state.limit_discharge_power_extra_w.value is not None:
+            lim["discharge_power_extra_w"] = int(round(state.limit_discharge_power_extra_w.value))
         bms_block["limit"] = lim
     if bms_block:
         out["bms"] = bms_block

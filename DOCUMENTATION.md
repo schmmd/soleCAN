@@ -604,18 +604,35 @@ Layout matches the standard J1939 limits-frame template:
 |-------|---------------------------------------------|-----------------------------------------------------------|
 | 0..1  | Discharge current limit, 0.01 A/bit         | 0x38A4 (145.0 A) dominant (~92 % of frames); 0x2710 (100.0 A) in the default pattern (boot/idle/active charging/low-SOC limp); 0x2EE0 (120.0 A) and 0x36B0 (140.0 A) as brief boot-ramp intermediates |
 | 2..3  | Max current-into-pack acceptance (regen) while in drive, 0.01 A/bit — never published during AC charging | SOC-dependent taper: 130 A at 10–14 %, 124 A at 20–75 %, 110.5 A at 80 %, 100 A at ≥90 % (and whenever the frame sits in its default pattern). Boot ramps through 0x27D8…0x2FA8 in 2-A steps (102→122 A) before settling. See SOC-taper table below. |
-| 4     | Companion flag to bytes 0..1                | 0x01 when bytes 0..1 ∈ {0x36B0, 0x38A4} (≥140 A discharge limit); 0x00 when bytes 0..1 ∈ {0x2710, 0x2EE0} (≤120 A) — transition is between the 120 A and 140 A rungs of the boot ramp |
-| 5     | Pack-voltage echo, **linear** (`V ≈ 0.222 × b5 + 56.9`) | Live value when byte 4 = 0x01; 0x00 when byte 4 = 0x00             |
+| 4..5  | Discharge-power allowance above 100 A baseline, BE u16 × 10 W — CONFIRMED (arithmetic) | 0x0000 when discharge limit is 100 A; otherwise tracks `(discharge_limit_a - 100 A) × pack_voltage_v`. Byte 4 is just the high byte: 0x01 at the 140/145 A rungs (> 2560 W), 0x00 at ≤ 120 A |
 | 6..7  | Charge-power allowance above 100 A baseline, BE u16 × 10 W | 0x0000 when charge limit is 100 A; otherwise tracks `(charge_limit_a - 100 A) × pack_voltage_v` |
 
 **The frame is mode-gated.** Bytes 0..1 and 2..3 never move
 independently: outside the boot slew-ramp, every observed change is a
 whole-frame switch between an ACTIVE shape (b0..1 = 145.0 A, b2..3 =
-SOC-band value, byte 4 = 0x01, byte 5 = live V echo) and the DEFAULT
+SOC-band value, bytes 4..5 / 6..7 = live power allowances) and the DEFAULT
 shape `27 10 27 10 00 00 00 00`. Boot, key-off, active AC charging, the
 sustained sub-10 %-SOC clamp, and the brief mid-drive transients are
 all the same default broadcast — one inactive mode, not separately
 computed limit reductions.
+
+**A third shape on another tractor** (TENTATIVE as to cause). Five
+key-on sessions from a second e25G — cluster and BMS awake, main
+contactor closed (F106 byte 0 = 0x45), but VC and motor controller
+never on the bus — settle on neither shape: the boot ramp goes
+27 10 → 2E E0 and then stops at **131.93–134.35 A** discharge /
+105.69–106.50 A acceptance (38 % SOC, pack 73.0 V, 4–19 °C), with live
+power fields. The settled value differs session to session and was
+higher in the warmer sessions, so on that tractor b0..1 is a computed
+limit, not a constant. Whether the driver is temperature, the missing
+VC, or a different BMS configuration is unresolved.
+
+A further tractor, driving normally with VC and MC present (46.6 %
+SOC, 27–29 °C), settles at **141.2 A** rather than 145 A and drifts
+141.22 → 141.19 A within one 150 s drive while acceptance creeps
+109.87 → 109.99 A. So the limit is computed there too, and since this
+is the warmest pack in the set, cold alone does not explain the
+sub-145 A values.
 
 Bytes 0..1 stay pinned at 145.0 A throughout drive captures even when
 instantaneous pack current on F100F3 peaks far above it (246 A
@@ -623,10 +640,12 @@ observed). It is therefore not an instantaneous ceiling — but it may
 still be an enforced **continuous** limit rather than an advisory: in
 the most aggressive long drives the worst-case 30 s and 60 s
 rolling-average currents are 143 A and 140 A, just under the published
-145 A, with only sub-30-s bursts exceeding it. Separately, the value
-itself never responds to load, temperature, or SOC in any capture (the
-only dynamics are the boot slew and the mode switch), so a static
-configured rating is as consistent with the data as a computed limit.
+145 A, with only sub-30-s bursts exceeding it. Separately, on this
+tractor the value itself never responds to load, temperature, or SOC
+in any capture (the only dynamics are the boot slew and the mode
+switch), so a static configured rating is as consistent with this
+tractor's data as a computed limit — but see the third shape above:
+on two other tractors the value does move.
 An inverted reading also fits: 100 A — the default-mode value — as the
 continuous rating, with 145 A a short-term boost allowance granted
 while the pack is healthy. Real instantaneous protection, if any, lives
@@ -675,15 +694,15 @@ thresholds noted for b0..1.
 **Common F107F3 patterns.** The frame has four dominant steady-state shapes plus
 startup/transition values:
 
-| Pattern                            | Bytes 0..1 | Bytes 2..3 | Byte 4 | Byte 5 | Context                              |
-|------------------------------------|------------|------------|--------|--------|--------------------------------------|
-| `38 A4 30 70 01 XX 00 YY`          | 145.0 A    | 124.0 A    | 0x01   | V_pack | Sustained drive default              |
-| `38 A4 32 C8 01 XX 00 YY`          | 145.0 A    | 130.0 A    | 0x01   | V_pack | Sustained low-SOC drive (10–14 %)    |
-| `38 A4 27 10 01 XX 00 YY`          | 145.0 A    | 100.0 A    | 0x01   | V_pack | High-SOC idle / brief drive transients |
-| `27 10 27 10 00 00 00 00`          | 100.0 A    | 100.0 A    | 0x00   | 0x00   | Boot / key-off / active charging / low-SOC limp |
+| Pattern                            | Bytes 0..1 | Bytes 2..3 | Bytes 4..5 | Context                              |
+|------------------------------------|------------|------------|------------|--------------------------------------|
+| `38 A4 30 70 01 XX 00 YY`          | 145.0 A    | 124.0 A    | 45 A × V  | Sustained drive default              |
+| `38 A4 32 C8 01 XX 00 YY`          | 145.0 A    | 130.0 A    | 45 A × V  | Sustained low-SOC drive (10–14 %)    |
+| `38 A4 27 10 01 XX 00 YY`          | 145.0 A    | 100.0 A    | 45 A × V  | High-SOC idle / brief drive transients |
+| `27 10 27 10 00 00 00 00`          | 100.0 A    | 100.0 A    | 0          | Boot / key-off / active charging / low-SOC limp |
 
-Byte 4 and byte 5 are not independent state bits — they move in lockstep with
-bytes 0..1. The `27 10` pattern is the BMS's default/zeroed broadcast and shows
+Bytes 4..5 are not independent state — they are computed from bytes 0..1 and
+pack voltage. The `27 10` pattern is the BMS's default/zeroed broadcast and shows
 up in several distinct contexts:
 
 - **Key-on boot ramp** (~1.5 s): discharge limit (bytes 0..1) climbs
@@ -708,29 +727,32 @@ throughout without F107F3 sustaining the clamp (only the brief
 transients above), while a drive that crossed below 10 % held the
 clamp continuously.
 
-Byte 5 is a pack-voltage echo with a **single linear encoding** — the
-previously-reported "banded, non-linear" behaviour was an analysis artifact:
+**Bytes 4..5 are the discharge-side twin of bytes 6..7** — a BE u16 ×
+10 W discharge-power allowance above the 100 A baseline:
 
-> **V_pack ≈ 0.222 × b5 + 56.9**, valid whenever byte 4 = 0x01.
+> **raw = (discharge_limit_a − 100 A) × pack_voltage_v / 10**
 
-Fit across 1,994 load samples from six driving captures (regen, high-gear,
-full-throttle reverse, braking, accelerate-decelerate): **R² = 0.9961, max
-residual 0.14 V, mean residual 0.075 V**. The fit holds across the full
-pack-voltage range and at idle — idle captures show b5 = 0x61,
-which the formula maps to 78.4 V against an F100F3 reading of 78.5 V. So byte 5
-is a coarser companion to the F100F3 pack-voltage field, with byte 4 acting
-as its enable.
+Across 87,951 paired F107/F100 frames in 42 captures from four
+tractors (drive, mowing, charging, boot ramps), the raw value matches
+to the nearest count in 87,941 frames and is off by one count in the
+other 10. No scale or offset was fitted; both are carried over from the
+bytes 6..7 decode.
 
-The discharge-voltage-limit and contactor-diagnostic theories remain ruled out
-(a static limit would not tick-by-tick track instantaneous V_pack; contactor
-state is discrete), but the "four bands with distinct intercepts" picture is
-withdrawn. The apparent bands were a single continuous line: the doc's
-"heavy-load sag" (0x5A–0x61) and "sustained drive" (0x6F–0x77) regions lie on
-one slope, and the pooled-R²=0.04 collapse was caused entirely by the cited
-"idle 0x56–0x59 → 101.7–102.2 V" band, which **does not exist in the real idle
-captures** (they read b5 = 0x61 → 78.5 V, on the line). Those 102 V samples
-were stale boot/transition frames, not a fourth band. Not surfaced as a separate channel — the
-full-precision pack voltage is already available from the F100F3 decode.
+This replaces two earlier readings that only held because this
+tractor's discharge limit is pinned at 145 A:
+
+- **"Byte 5 = pack-voltage echo, V ≈ 0.222 × b5 + 56.9"** is the same
+  formula with the limit fixed at 145 A: `V = (256 + b5) × 10 / 45 =
+  0.2222 × b5 + 56.89`. The echo reading is ruled out by the other
+  tractor's sessions, where pack voltage sits at 73.0 V while byte 5
+  takes 233 / 237 / 240 / 251 in step with a 131.93 / 132.41 / 132.90 /
+  134.35 A limit.
+- **"Byte 4 = companion flag / mode"** is the high byte of the u16. It
+  flips between the 120 A and 140 A boot rungs because that is where
+  the allowance crosses 2560 W at ~78 V.
+
+The physical meaning ("power allowance") is inferred by symmetry with
+bytes 6..7; only the arithmetic is confirmed.
 
 #### F108F3 — BMS active fault bitmap — CONFIRMED via injection
 

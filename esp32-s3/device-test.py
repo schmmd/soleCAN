@@ -97,7 +97,7 @@ FIX_CELLS = (0x18F113F3, "0E420E430E440E45")  # cells 1-4: 3.650..3.653 V
 FIX_CELLSUM = (0x18F102F3, "0E450E4204010003")  # max 3653 (#4) min 3650 (#1)
 FIX_TEMPSUM = (0x18F104F3, "413E030103000000")  # max 25 C (#3) min 22 C (#1)
 FIX_F106 = (0x18F106F3, "0501000000000000")  # state bytes 0x05 / 0x01
-FIX_F107 = (0x18F107F3, "3A980F3202000064")  # 150 A dis / 38.9 A chg / +1000 W
+FIX_F107 = (0x18F107F3, "3A980F3202000064")  # 150 A dis / 38.9 A chg / +5120 W dis / +1000 W chg
 FIX_F108_SET = (0x18F108F3, "0100000000000000")  # fault code 100 active
 FIX_F108_CLR = (0x18F108F3, "0000000000000000")
 FIX_MOTOR = (0x18FF21CA, "64005C1241460014")  # 1500 RPM fwd, R2, 25/30 C
@@ -1098,7 +1098,7 @@ def stage_inject(args) -> None:
         check(approx(jget(j, "bms.limit.discharge_a"), 150.0)
               and approx(jget(j, "bms.limit.charge_a"), 38.9)
               and approx(jget(j, "bms.limit.charge_power_extra_w"), 1000, 1)
-              and jget(j, "bms.limit.mode") == 2,
+              and approx(jget(j, "bms.limit.discharge_power_extra_w"), 5120, 1),
               "BMS current limits decode", f"got {jget(j, 'bms.limit')}")
 
         # Faults: BMS code 100 + MC SPN 520 latched
