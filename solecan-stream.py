@@ -895,7 +895,8 @@ def count_soc_transitions(state: State) -> int:
     """
     n = 0
     last: Optional[float] = None
-    for _ts, sc in state.soc_history:
+    # Snapshot: the reader thread appends to and trims the deque meanwhile.
+    for _ts, sc in list(state.soc_history):
         if last is not None and sc != last:
             n += 1
         last = sc
@@ -913,7 +914,8 @@ def _estimate_soc_eta_s(state: State, target: float,
     each 0.385%/count step for >1000 s in CV taper). Returns None when
     SOC isn't moving in the requested direction.
     """
-    samples = state.soc_history
+    # Snapshot: the reader thread appends to and trims the deque meanwhile.
+    samples = list(state.soc_history)
     if len(samples) < 2:
         return None
     t1, s1 = samples[-1]
