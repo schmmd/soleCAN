@@ -237,8 +237,8 @@ dual capture):
 | 3–4     | `00 00`            | `01 01`           | Status bits — set when charging engages  |
 | 5–6     | `00 00`            | `02 EE..02 F1`    | **Charger output voltage, BE u16 × 0.1 V** — mirrors FF50 `data[0..1]` (75.0–75.3 V here). Tracks pack V while delivering. |
 | 7–8     | `00 00`            | `00 C7`           | **Charger output current, BE u16 × 0.1 A** — mirrors FF50 `data[2..3]` (19.9 A at `00 C7`). |
-| 9–10    | `00 00`            | counts up 1/s     | TENTATIVE: **Charging elapsed, BE u16 seconds** — byte 10 is the 1-Hz tick, byte 9 its carry |
-| 11–12   | `FF FF`            | `53xx..56xx`      | TENTATIVE: **Remaining time, BE u16** (unit unverified); `FFFF` renders as `-` |
+| 9–10    | `00 00`            | counts up 1/s     | **Charging elapsed, BE u16 seconds** — CONFIRMED against the iBMS "Time charged" / "Charging elapsed" fields during a live 240 V charge (`01 A7` = 423 s ↔ `7m3s`) |
+| 11–12   | `FF FF`            | `53xx..56xx`      | **Remaining time, BE u16 seconds** — CONFIRMED against iBMS "Time to charge" / "Remaining" (`4E EF` = 20207 s ↔ `5h36m47s`); `FFFF` renders as `-` |
 | 13–20   | `00`               | `00`              | Reserved / zero                          |
 | 21      | `FF`               | `00`              | Status — `FF` when no charger, `00` during charge |
 | 22–23   | `00`               | `00`              | Reserved                                 |
@@ -256,9 +256,19 @@ mirrored; see DOCUMENTATION.md §FF50E5 for the full frame layout.
 iBMS polls it only on the System overview, Cell info and Charge info tabs,
 and that panel has exactly the fields this block carries: Charge conn,
 Charge state, Charger output (V), Charger output (A), Charging elapsed,
-Remaining. The elapsed / remaining assignment above is read off that field
+Remaining. The elapsed / remaining assignment was first read off that field
 list and the idle `Not Connected / 0.0V / 0.0A / 0s / -` screenshot (all
-zero, bytes 11–12 `FF FF`); it has not been checked against a live charge.
+zero, bytes 11–12 `FF FF`), then checked against a live charge on
+2026-12-28: four screenshots of the System overview and Charge info pages,
+matched to a listen-only capture by save time, agree with bytes 9–10 and
+11–12 to within the 1–4 s between a poll and a screenshot (e.g. `4m39s` /
+`5h39m12s` on screen ↔ 277 s / 20353 s on the wire). In the same capture
+bytes 0–4 (`02 03 01 01 01` while charging) all dropped to `00` in the first
+poll after the charger was unplugged, as Connection / ON-OFF / State /
+CC-CV went to `Not Connected` / `Not Started` / `Not Charging` / `None`;
+which of the five bytes drives which field is still open. With the key off
+the BMS stopped answering about 1.5 s after the unplug (wake mask `0x0F50`
+went `02` → `00`).
 
 **Implication for the UDAN `0x87 = DID 0x4000` mapping.** Byte 0 plausibly
 mirrors the CSV "Alarm number" column (count of active alarms), and the
@@ -652,7 +662,7 @@ capture):
 | `0x2830` top-1 max-temp tuple              | `F104F3` data[0] + data[2]           | Max module °C + 1-based probe number      |
 | `0x2838` top-1 min-temp tuple              | `F104F3` data[1] + data[3]           | Min module °C + 1-based probe number      |
 | `0x4000` byte 0 (active-alarm count, TENTATIVE) | `F108F3` (active fault bitmap)  | `F108F3` is the authoritative broadcast bitmap; `0x4000`'s relationship to alarms is now questioned — see the `0x4000` section above. |
-| `0x4000` bytes 5..8 (charger telemetry block) | `FF50E5` `data[0..3]`         | Charger output V (BE u16 × 0.1 V) + output I (BE u16 × 0.1 A); the FF50 fault-flag byte is not mirrored; `0x4000` byte 9 remains UNKNOWN |
+| `0x4000` bytes 5..8 (charger telemetry block) | `FF50E5` `data[0..3]`         | Charger output V (BE u16 × 0.1 V) + output I (BE u16 × 0.1 A); the FF50 fault-flag byte is not mirrored; bytes 9..12 are elapsed / remaining seconds, which FF50 does not carry |
 
 The diagnostic-port DIDs expose the **full** BMS internal state (cell
 extrema as top-4 sorted tuples, calibration tables, identity blocks,
@@ -1286,8 +1296,9 @@ What routine `0xF009` does is UNKNOWN. Note it is a *start routine* call
   (see above); remaining open question is what the blob *is*.
 - **Routine `0xF009`.** Trigger is known (force-control page); function is not.
 - **Sys. para vs Cal. para.** Which of each even / odd `0x30xx` pair is which.
-- **Remaining tentative payload fields:** `0x4000` bytes 9..12 (elapsed /
-  remaining); `0x0902` current scale; the all-`FF` Charge info blocks
+- **Remaining tentative payload fields:** which of `0x4000` bytes 0..4 is
+  which state field; `0x0902` current scale (still all zero during a 39 A
+  charge); the all-`FF` Charge info blocks
   (`0x0EA0`/`0x0EA1`, `0x2803`/`0x2804`); Hall column order in `0x0E70`;
   `0x2810` bytes 2..3; `0x0620` DTU layout; the Signal-detection DIDs.
   The byte-10 / byte-9 state code in `0x2800`/`0x2810`, once read as
