@@ -374,7 +374,15 @@ private class FrameBuffer {
     fun takeFrame(): ByteArray? {
         if (buf.position() < 2) return null
         val len = buf.getShort(0).toInt() and 0xFFFF
-        if (len == 0 || len > MAX_FRAME_LEN) {
+        // Joining the stream mid-frame (the firmware starts pushing before our
+        // subscribe completes) puts JSON text where the header should be. Two
+        // bytes of minified JSON are both >= 0x20, so they read as a length of
+        // at least 0x2020 — above MAX_FRAME_LEN, hence rejected here at once
+        // instead of waiting for thousands of bytes. Every frame starts a fresh
+        // notification, so dropping chunk by chunk realigns on the next frame.
+        if (len == 0 || len > MAX_FRAME_LEN ||
+            (buf.position() > 2 && buf.get(2) != '{'.code.toByte())
+        ) {
             android.util.Log.w("BleClient", "implausible frame len=$len — resyncing")
             buf.clear()
             return null
@@ -389,7 +397,9 @@ private class FrameBuffer {
     }
 
     companion object {
-        private const val MAX_FRAME_LEN = 16 * 1024
+        // Firmware limit (g_ble_tx_buf in esp32-s3/src/main.cpp). Must stay
+        // below 0x2020 for the mid-frame detection in takeFrame to hold.
+        private const val MAX_FRAME_LEN = 8192
         private const val MAX_BUFFER    = 32 * 1024
     }
 }
