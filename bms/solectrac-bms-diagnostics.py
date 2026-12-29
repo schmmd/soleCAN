@@ -581,6 +581,7 @@ class BmsState:
                 "discharge_ah": self.discharge_ah,
                 "charge_ah_session": _delta(self.charge_ah, self.charge_ah_base, 1),
                 "discharge_ah_session": _delta(self.discharge_ah, self.discharge_ah_base, 1),
+                "remaining_ah": remaining_ah(self),
                 "rtc_s": self.rtc_s,
                 "rtc": rtc_iso(self.rtc_s),
                 "rtc_offset_s": self.rtc_offset_s,
@@ -799,6 +800,13 @@ def limit_rows(st) -> list:
                          "over": over, "live": live, "levels": levels,
                          "margin": margin, "hit": hit})
     return rows
+
+
+def remaining_ah(st):
+    """Rated capacity (0x0100 bytes 1..2, × 0.1 Ah) × SOC — derived, not read."""
+    if st.soc_pct is None or len(st.batt_config) < 3:
+        return None
+    return round(_be_u16(st.batt_config, 1) / 10.0 * st.soc_pct / 100.0, 1)
 
 
 def _delta(current, base, ndigits):
@@ -1645,6 +1653,7 @@ function renderOverview(s) {
   $('ov-counters').innerHTML = [
     row('Cells', fmtInt(p.cell_count)),
     row('State code', p.state_code == null ? dash : `${p.state_code} (raw, meaning unknown)`),
+    row('Remaining (rated capacity × SOC)', fmtNum(p.remaining_ah, 1, 'Ah')),
     row('Charged (session)', fmtNum(p.charge_ah_session, 1, 'Ah')),
     row('Discharged (session)', fmtNum(p.discharge_ah_session, 1, 'Ah')),
     row('Charged (lifetime)', fmtNum(p.charge_ah, 0, 'Ah')),
