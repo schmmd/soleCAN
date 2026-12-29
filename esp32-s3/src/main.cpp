@@ -3574,11 +3574,13 @@ void socketcandSendFrame(const twai_message_t& msg, int8_t channel) {
     uint32_t now_ms = millis();
     uint32_t secs   = now_ms / 1000;
     uint32_t usecs  = (now_ms % 1000) * 1000;
-    // EFF flag (bit 31) marks the ID as 29-bit extended — python-can expects this.
-    uint32_t id_wire = msg.identifier | (msg.extd ? 0x80000000UL : 0);
+    // As socketcand itself prints them: 8 hex digits for a 29-bit ID, 3 for an
+    // 11-bit one, and no EFF flag bit. python-can tells the two apart by the
+    // field width alone and takes the number as the ID unmasked.
     char line[80];
-    int n = snprintf(line, sizeof(line), "< frame %lX %lu.%06lu ",
-                     (unsigned long)id_wire,
+    int n = snprintf(line, sizeof(line),
+                     msg.extd ? "< frame %08lX %lu.%06lu " : "< frame %03lX %lu.%06lu ",
+                     (unsigned long)msg.identifier,
                      (unsigned long)secs, (unsigned long)usecs);
     for (int i = 0; i < msg.data_length_code && n < (int)sizeof(line) - 4; i++)
         n += snprintf(line + n, sizeof(line) - n, "%02X", msg.data[i]);
